@@ -302,6 +302,18 @@ class Settings(BaseSettings):
     INFRA_BILLING_AUTORECORD_ENABLED: bool = False
     INFRA_BILLING_AUTORECORD_INTERVAL_SECONDS: int = 300
 
+    # Платная опция «Премиум-локация»: отдельный сквад, учёт ГБ по нодам опции (UUID через запятую)
+    LOCATION_ADDON_ENABLED: bool = False
+    LOCATION_ADDON_SQUAD_UUID: str = ''
+    LOCATION_ADDON_NODE_UUID: str = ''
+    LOCATION_ADDON_PRICE_KOPEKS: int = 10000
+    LOCATION_ADDON_PERIOD_DAYS: int = 30
+    LOCATION_ADDON_TRAFFIC_GB: int = 50
+    LOCATION_ADDON_TOPUP_GB: int = 20
+    LOCATION_ADDON_TOPUP_PRICE_KOPEKS: int = 5000
+    LOCATION_ADDON_WARN_PERCENT: int = 80
+    LOCATION_ADDON_CHECK_INTERVAL_SECONDS: int = 600
+
     # Ограниченный grace-доступ для продления истёкшей подписки.
     # Режимы: false (выключено), observe (только журнал), true (активно),
     # drain (не выдавать новые grace-сессии, но завершать уже открытые).

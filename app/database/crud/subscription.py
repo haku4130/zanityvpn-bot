@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import and_, case, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, inspect as sa_inspect, select, update
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -1280,6 +1280,31 @@ async def _is_free_source_tariff(db: AsyncSession, tariff_id: int) -> bool:
         return False
 
 
+async def _resume_addon_after_renewal(db: AsyncSession, subscription: Subscription) -> None:
+    """Снять паузу опции «Премиум-локация» в транзакции продления, чтобы её сквад ушёл в панель вместе с ним."""
+    if not settings.LOCATION_ADDON_ENABLED:
+        return
+    from app.services.location_addon import service as loc_addon
+
+    # Продление уходит в БД до точки сохранения: её откат его не заденет.
+    await db.flush()
+    subscription_id = subscription.id
+    state = sa_inspect(subscription)
+    loaded = [key for key in state.mapper.attrs.keys() if key not in state.unloaded]
+    try:
+        async with db.begin_nested():
+            # Порядок блокировок фичи: подписка, потом опция.
+            await db.execute(select(Subscription.id).where(Subscription.id == subscription_id).with_for_update())
+            await loc_addon.resume_if_paused(db, subscription)
+    except Exception as error:
+        logger.warning(
+            'Премиум-локация: не удалось снять паузу при продлении', subscription_id=subscription_id, error=error
+        )
+        # Откат точки сохранения сбрасывает загруженные поля подписки: перечитать, иначе обращение к ним упадёт.
+        if state.expired_attributes:
+            await db.refresh(subscription, loaded)
+
+
 async def extend_subscription(
     db: AsyncSession,
     subscription: Subscription,
@@ -1632,6 +1657,8 @@ async def extend_subscription(
 
     if days > 0:
         subscription.pending_panel_expire_at = subscription.end_date
+        await _resume_addon_after_renewal(db, subscription)
+
     subscription.updated_at = current_time
 
     # Only a caller's explicit paid/reset decision creates an entitlement.
@@ -1995,6 +2022,7 @@ async def reactivate_subscription(db: AsyncSession, subscription: Subscription, 
     old_status = subscription.status
     subscription.status = SubscriptionStatus.ACTIVE.value
     subscription.updated_at = now
+    await _resume_addon_after_renewal(db, subscription)
 
     if commit:
         await db.commit()

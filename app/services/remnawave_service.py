@@ -34,6 +34,7 @@ from app.external.remnawave_api import (
     RemnaWaveInvalidUserIdError,
     coerce_panel_user_id,
 )
+from app.services.location_addon.squads import with_addon_squads
 from app.services.panel_sync import (
     BULK_SNAPSHOT,
     link_subscription_panel_identity,
@@ -1312,7 +1313,7 @@ class RemnaWaveService:
                             api,
                             subscription.id,
                             user_id=_panel_user_id,
-                            active_internal_squads=new_squads,
+                            active_internal_squads=with_addon_squads(new_squads, subscription),
                         )
                         panel_updated += 1
                     except Exception as error:

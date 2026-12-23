@@ -18,6 +18,7 @@ from app.external.remnawave_api import (
     RemnaWaveUser,
     is_user_not_found_error,
 )
+from app.services.location_addon.squads import with_addon_squads
 
 # Правила поля стратегии живут в пакете синхронизации; имя оставлено здесь для
 # внешнего кода, который импортировал его из сервиса.
@@ -1611,7 +1612,7 @@ class SubscriptionService:
                         # сквады (у подписки без connected_squads это не намерение
                         # «отключить», а просто отсутствие данных) — как в dev.
                         if sub.connected_squads:
-                            update_kwargs['active_internal_squads'] = sub.connected_squads
+                            update_kwargs['active_internal_squads'] = with_addon_squads(sub.connected_squads, sub)
 
                         # Не отправляем null — RemnaWave API не принимает null для externalSquadUuid (A039)
                         if ext_squad_uuid is not None:

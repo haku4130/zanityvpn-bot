@@ -15,6 +15,7 @@ from sqlalchemy.orm import joinedload
 from app.config import settings
 from app.database.crud.tariff import get_tariff_by_id
 from app.database.models import Subscription, SubscriptionStatus, User
+from app.services.location_addon.squads import with_addon_squads
 from app.services.panel_sync import patch_panel_squads
 
 
@@ -90,7 +91,7 @@ async def sync_tariff_squads_in_background(tariff_id: int, admin_id: int) -> Non
                             await patch_panel_squads(
                                 api,
                                 user_id=remnawave_id,
-                                squads=new_squads,
+                                squads=with_addon_squads(new_squads, sub),
                                 external_squad_uuid=ext_squad_uuid,
                                 update_call=lambda **kwargs: update_panel_user_grace_safe(api, sub.id, **kwargs),
                             )

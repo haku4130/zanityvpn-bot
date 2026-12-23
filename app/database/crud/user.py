@@ -20,6 +20,7 @@ from app.database.crud.subscription_segments import segment_condition
 from app.database.models import (
     AdvertisingCampaign,
     AdvertisingCampaignRegistration,
+    LocationAddon,
     PaymentMethod,
     PromoGroup,
     Subscription,
@@ -1539,6 +1540,12 @@ async def get_inactive_users(db: AsyncSession, months: int = 3) -> list[User]:
         select(Subscription.user_id).where(Subscription.end_date >= threshold_date).distinct().scalar_subquery()
     )
 
+    # Опция «Премиум-локация» на паузе хранится бессрочно: владельца не удаляем
+    # (литерал вместо STATUS_PAUSED сервиса — иначе циклический импорт)
+    users_with_paused_addon = (
+        select(LocationAddon.user_id).where(LocationAddon.status == 'paused').distinct().scalar_subquery()
+    )
+
     result = await db.execute(
         select(User)
         .options(
@@ -1552,6 +1559,7 @@ async def get_inactive_users(db: AsyncSession, months: int = 3) -> list[User]:
                 User.last_activity < threshold_date,
                 User.status == UserStatus.ACTIVE.value,
                 User.id.not_in(users_with_recent_subs),
+                User.id.not_in(users_with_paused_addon),
             )
         )
     )

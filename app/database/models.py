@@ -2854,6 +2854,9 @@ class Subscription(Base):
     modem_enabled = Column(Boolean, default=False)
 
     connected_squads = Column(JSON, default=list)
+    # Сквады платных опций (премиум-локация): в панель уходят вместе с connected_squads,
+    # но хранятся отдельно, чтобы смена тарифа и синк из панели их не затирали.
+    addon_squads = Column(JSON, default=list)
 
     autopay_enabled = Column(Boolean, default=False)
     autopay_days_before = Column(Integer, default=3)
@@ -5748,6 +5751,43 @@ class ReachabilityTargetPref(Base):
     note = Column(Text, nullable=True)
     updated_by_user_id = Column(Integer, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
+
+
+class LocationAddon(Base):
+    """Платная опция «Премиум-локация» к подписке: срок, лимит ГБ по ноде опции, автопродление."""
+
+    __tablename__ = 'location_addons'
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    subscription_id = Column(
+        Integer, ForeignKey('subscriptions.id', ondelete='CASCADE'), nullable=False, unique=True, index=True
+    )
+    # active — локация подключена; limited — исчерпан лимит ГБ; expired — истёк срок; revoked — снята админом;
+    # paused — подписка неактивна, остаток заморожен
+    status = Column(String(16), nullable=False, default='active')
+    source = Column(String(16), nullable=False, default='purchase')
+    period_start = Column(AwareDateTime(), nullable=False)
+    end_date = Column(AwareDateTime(), nullable=False)
+    traffic_limit_gb = Column(Integer, nullable=False, default=50)
+    extra_gb = Column(Integer, nullable=False, default=0)
+    # Трафик ноды опции за день начала периода до покупки: панель считает по дням целиком
+    baseline_bytes = Column(BigInteger, nullable=False, default=0)
+    used_bytes = Column(BigInteger, nullable=False, default=0)
+    usage_checked_at = Column(AwareDateTime(), nullable=True)
+    autopay = Column(Boolean, nullable=False, default=True)
+    warned_usage = Column(Boolean, nullable=False, default=False)
+    reminded_expiry = Column(Boolean, nullable=False, default=False)
+    paused_at = Column(AwareDateTime(), nullable=True)
+    paused_remaining_seconds = Column(Integer, nullable=True)
+    # Трафик ноды опции, уже учтённый до паузы: вычитается из показаний панели после возобновления
+    used_offset_bytes = Column(BigInteger, nullable=False, default=0)
+    resume_notice_pending = Column(Boolean, nullable=False, default=False)
+    created_at = Column(AwareDateTime(), default=func.now())
+    updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
+
+    user = relationship('User')
+    subscription = relationship('Subscription')
 
 
 class DpiCheckerAction(Base):

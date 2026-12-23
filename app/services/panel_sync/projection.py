@@ -44,6 +44,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 
 from app.database.models import SubscriptionStatus
+from app.services.location_addon.squads import without_addon_squads
 from app.utils.subscription_utils import coerce_panel_device_limit
 from app.utils.timezone import panel_datetime_to_utc
 
@@ -501,8 +502,10 @@ def project_onto_subscription(
         changed.add('device_limit')
 
     # Пустой список сквадов значит «панель ещё не знает», а не «отобрать все».
-    if policy.takes_squads and snapshot.squads and set(snapshot.squads) != set(subscription.connected_squads or []):
-        subscription.connected_squads = list(snapshot.squads)
+    # Сквады платных опций живут в addon_squads и в connected_squads не попадают.
+    panel_squads = without_addon_squads(snapshot.squads, subscription)
+    if policy.takes_squads and panel_squads and set(panel_squads) != set(subscription.connected_squads or []):
+        subscription.connected_squads = panel_squads
         changed.add('connected_squads')
 
     return changed

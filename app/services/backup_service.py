@@ -63,6 +63,7 @@ from app.database.models import (
     KassaAiPayment,
     LandingPage,
     LavaPayment,
+    LocationAddon,
     MainMenuButton,
     MenuLayoutHistory,
     MonitoringLog,
@@ -342,6 +343,8 @@ class BackupService:
             UserChannelSubscription,
             PartnerApplication,
             CabinetRefreshToken,
+            # --- Premium location add-on ---
+            LocationAddon,
         ]
 
         self.backup_models_ordered = self._base_backup_models.copy()
@@ -1666,6 +1669,8 @@ class BackupService:
             'poll_options',
             'poll_questions',
             'polls',
+            # --- Premium location add-on ---
+            'location_addons',
             # --- Wheel ---
             'wheel_spins',
             'wheel_prizes',

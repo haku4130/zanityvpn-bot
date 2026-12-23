@@ -167,6 +167,13 @@ _ADMIN_ONLY_PERIOD_MODELS = frozenset(
     }
 )
 
+# Платные опции с одним фиксированным периодом: выбирать не из чего, выделять нечего.
+_SINGLE_PERIOD_ADDON_MODELS = frozenset(
+    {
+        'app.cabinet.routes.subscription_modules.location_addon.LocationAddonResponse',
+    }
+)
+
 
 def _period_models() -> dict[str, set[str]]:
     """Все модели кабинета, описывающие период с ценой."""

@@ -19,6 +19,7 @@ from .subscription_modules import (
     daily_router,
     devices_router,
     lava_recurrent_router,
+    location_addon_router,
     platega_recurrent_router,
     purchase_router,
     renewal_router,
@@ -57,6 +58,7 @@ router.include_router(tariff_switch_router)
 router.include_router(revoke_router)
 router.include_router(platega_recurrent_router)
 router.include_router(lava_recurrent_router)
+router.include_router(location_addon_router)
 router.include_router(cashera_recurrent_router)
 
 from .subscription_modules.cispay_recurrent import router as cispay_recurrent_router

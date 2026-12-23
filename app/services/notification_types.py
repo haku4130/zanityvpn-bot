@@ -80,6 +80,9 @@ class NotificationType(Enum):
     GRACE_ACCESS_GRANTED = 'grace_access_granted'
     GRACE_ACCESS_ENDED = 'grace_access_ended'
 
+    # Опция «Премиум-локация»: лимит, продление, окончание
+    LOCATION_ADDON = 'location_addon'
+
     # Support tickets
     TICKET_REPLY = 'ticket_reply'
 

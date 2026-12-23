@@ -1190,10 +1190,24 @@ def get_subscription_keyboard(
     gift_enabled: bool = False,
     multiple_tariffs: bool = False,
     cispay_recurring: bool = False,
+    location_addon_paused: bool = False,
 ) -> InlineKeyboardMarkup:
+    """multiple_tariffs и location_addon_paused — только для темы форка: «Тариф» в подменю «Ещё»
+    при двух и более тарифах; кнопка опции «Премиум-локация», пока она на паузе."""
     from app.config import settings
 
     texts = get_texts(language)
+    if settings.PREMIUM_THEME_ENABLED and not settings.is_multi_tariff_enabled():
+        return _fork_subscription_keyboard(
+            texts,
+            has_subscription,
+            is_trial,
+            subscription,
+            gift_enabled,
+            multiple_tariffs=multiple_tariffs,
+            location_addon_paused=location_addon_paused,
+        )
+
     keyboard = []
 
     # Sub ID suffix for multi-tariff callback routing
@@ -1492,6 +1506,16 @@ def _fork_subscription_more_buttons(
     return buttons
 
 
+def _fork_location_addon_row(texts, subscription, *, paused: bool = False) -> list[InlineKeyboardButton] | None:
+    """Кнопка опции «Премиум-локация»: к действующей платной подписке или к опции на паузе."""
+    from app.services.location_addon.service import is_configured, subscription_eligible
+    from app.services.location_addon.texts import locaddon_text
+
+    if not is_configured() or not (paused or subscription_eligible(subscription)):
+        return None
+    return [InlineKeyboardButton(text=locaddon_text(texts, 'FORK_LOCADDON_BUTTON'), callback_data='locaddon_menu')]
+
+
 def get_subscription_more_keyboard(
     language: str,
     subscription,
@@ -1508,6 +1532,91 @@ def get_subscription_more_keyboard(
     rows = [[button] for button in buttons]
     rows.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _fork_subscription_keyboard(
+    texts,
+    has_subscription: bool,
+    is_trial: bool,
+    subscription,
+    gift_enabled: bool,
+    *,
+    multiple_tariffs: bool = False,
+    location_addon_paused: bool = False,
+) -> InlineKeyboardMarkup:
+    """Кнопки экрана «Подписка» под темой форка: четыре ряда, второстепенное — в подменю «Ещё».
+
+    Зелёная одна: «Подключиться», а у закончившейся подписки — покупка (продлить/купить).
+    Цвета заданы явно: таблица темы красит subscription_extend в зелёный, а web_app-кнопку
+    не красит вовсе. «Устройства» и «Ещё» — без цвета.
+    """
+    keyboard: list[list[InlineKeyboardButton]] = []
+
+    if not has_subscription:
+        keyboard.append(
+            [InlineKeyboardButton(text=texts.FORK_BUTTON_CHOOSE_TARIFF, callback_data='menu_buy', style='success')]
+        )
+        if gift_enabled:
+            keyboard.append([InlineKeyboardButton(text=texts.FORK_BUTTON_GIFT, callback_data='subscription_gift')])
+        keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')])
+        return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+    ended = _fork_subscription_ended(subscription)
+    keyboard.append([_fork_connect_button(texts, subscription, 'primary' if ended else 'success')])
+    purchase_style = 'success' if ended else 'primary'
+
+    happ_row = get_happ_download_button_row(texts)
+    if happ_row:
+        keyboard.append(happ_row)
+
+    if is_trial:
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.FORK_BUTTON_BUY_SUBSCRIPTION, callback_data='subscription_upgrade', style=purchase_style
+                )
+            ]
+        )
+    else:
+        tariff = getattr(subscription, 'tariff', None) if subscription else None
+        if tariff and getattr(tariff, 'is_daily', False):
+            # Суточный тариф: пауза/возобновление как у апстрима.
+            from app.database.models import SubscriptionStatus
+
+            is_inactive = getattr(subscription, 'status', None) in (
+                SubscriptionStatus.DISABLED.value,
+                SubscriptionStatus.EXPIRED.value,
+                SubscriptionStatus.LIMITED.value,
+            )
+            if is_inactive or getattr(subscription, 'is_daily_paused', False):
+                pause_text = texts.t('RESUME_DAILY_BUTTON', '▶️ Возобновить подписку')
+            else:
+                pause_text = texts.t('PAUSE_DAILY_BUTTON', '⏸️ Приостановить подписку')
+            row = [InlineKeyboardButton(text=pause_text, callback_data='toggle_daily_subscription_pause')]
+        else:
+            row = [
+                InlineKeyboardButton(
+                    text=texts.FORK_BUTTON_EXTEND, callback_data='subscription_extend', style=purchase_style
+                )
+            ]
+        # Устройствами закончившейся подписки управлять незачем — сначала продление.
+        if not ended:
+            row.append(
+                InlineKeyboardButton(text=texts.FORK_BUTTON_DEVICES, callback_data='subscription_manage_devices')
+            )
+        keyboard.append(row)
+        if not ended or location_addon_paused:
+            locaddon_row = _fork_location_addon_row(texts, subscription, paused=location_addon_paused)
+            if locaddon_row:
+                keyboard.append(locaddon_row)
+
+    if _fork_subscription_more_buttons(
+        texts, subscription, is_trial=is_trial, gift_enabled=gift_enabled, multiple_tariffs=multiple_tariffs
+    ):
+        keyboard.append([InlineKeyboardButton(text=texts.FORK_BUTTON_SUB_MORE, callback_data='sub_more')])
+
+    keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
 def get_payment_methods_keyboard_with_cart(

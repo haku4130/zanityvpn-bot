@@ -533,6 +533,7 @@ class BotConfigurationService:
         'SQLITE_': 'SQLITE',
         'REDIS_': 'REDIS',
         'REMNAWAVE': 'REMNAWAVE',
+        'LOCATION_ADDON_': 'REMNAWAVE',
         'TRIAL_': 'TRIAL',
         'TRAFFIC_PACKAGES': 'TRAFFIC_PACKAGES',
         'PRICE_TRAFFIC': 'TRAFFIC_PACKAGES',
@@ -2671,6 +2672,13 @@ class BotConfigurationService:
                     infra_billing_autorecord_service.schedule_restart()
                 except Exception as error:
                     logger.error('Не удалось перезапустить автоучёт оплат серверов', error=error)
+            elif key in {'LOCATION_ADDON_ENABLED', 'LOCATION_ADDON_CHECK_INTERVAL_SECONDS'}:
+                try:
+                    from app.services.location_addon.usage_service import location_addon_usage_service
+
+                    location_addon_usage_service.schedule_restart()
+                except Exception as error:
+                    logger.error('Не удалось перезапустить учёт премиум-локации', error=error)
             elif key in {
                 'REMNAWAVE_API_URL',
                 'REMNAWAVE_API_KEY',

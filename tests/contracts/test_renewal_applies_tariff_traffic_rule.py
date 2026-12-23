@@ -37,6 +37,9 @@ KNOWN_WITHOUT_RULE: dict[str, str] = {
     ),
     'app/database/crud/subscription.py::activate_pending_trial_subscription': 'активация триала: лимит триала',
     'app/database/crud/subscription.py::resume_daily_subscription': 'суточное возобновление: лимит ведёт суточный сервис',
+    'app/services/location_addon/service.py::resume': (
+        'конец периода платной опции «Премиум-локация», не подписки; трафик тарифа не затрагивает'
+    ),
     'app/cabinet/routes/subscription_modules/daily.py::toggle_subscription_pause': (
         'суточная пауза/возобновление из кабинета: лимит ведёт суточный сервис'
     ),

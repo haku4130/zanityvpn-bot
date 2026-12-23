@@ -39,7 +39,7 @@ from app.keyboards.inline import (
     get_trial_keyboard,
     get_updated_subscription_settings_keyboard,
 )
-from app.localization.fork_text import fork_text
+from app.localization.fork_text import fork_devices, fork_period, fork_text, fork_traffic, fork_traffic_usage
 from app.localization.texts import Texts, get_texts
 from app.services.admin_notification_service import AdminNotificationService
 from app.services.pricing_engine import pricing_engine
@@ -61,6 +61,7 @@ from app.services.trial_activation_service import (
 )
 from app.services.user_cart_service import user_cart_service
 from app.utils.decorators import error_handler
+from app.utils.fork_subscription import _fork_days_left, _fork_status_label
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
 
 
@@ -176,6 +177,8 @@ from .happ import (
     handle_happ_download_request,
 )
 from .links import handle_connect_subscription, handle_open_subscription_link, handle_subscription_mirrors
+from .location_addon import register_handlers as register_location_addon_handlers
+from .more import fork_has_tariff_choice, show_subscription_more
 from .pricing import _build_subscription_period_prompt, _prepare_subscription_summary
 from .promo import (
     _build_promo_group_discount_text,
@@ -193,6 +196,141 @@ from .traffic import (
     handle_switch_traffic,
     select_traffic,
 )
+
+
+def _fork_period_line(texts, subscription, tariff, *, expiring: bool = False) -> str | None:
+    """«⏳ До <b>25.10.2026</b> · осталось 8 дней» или «⏳ Закончилась <b>09.10.2026</b>»; без срока — None.
+
+    expiring — статус уже «⏳ скоро истекает»: у срока тогда будильник, чтобы не было двух песочных часов.
+    """
+    end_date = getattr(subscription, 'end_date', None)
+    # У суточного тарифа срока нет (апстрим тоже не показывает «Действует до»).
+    if not end_date or (tariff and getattr(tariff, 'is_daily', False)):
+        return None
+    icon = texts.FORK_SUB_PERIOD_ICON_SOON if expiring else texts.FORK_SUB_PERIOD_ICON
+    date = format_local_datetime(end_date, '%d.%m.%Y')
+    if getattr(subscription, 'actual_status', None) == 'expired' or end_date <= datetime.now(UTC):
+        return texts.FORK_SUB_INFO_ENDED.format(icon=icon, date=date)
+    days_left = _fork_days_left(subscription)
+    if days_left >= 1:
+        return texts.FORK_SUB_INFO_UNTIL.format(icon=icon, date=date, days=fork_period(texts, days_left))
+    return texts.FORK_SUB_INFO_LAST_DAY.format(icon=icon, date=date)
+
+
+def _fork_devices_value(texts, subscription, devices_used: str | int | None) -> str:
+    """«2 из 3»; панель не ответила — только лимит, как rich-меню."""
+    if devices_used in (None, '', '—'):
+        return Texts.format_device_limit(subscription.device_limit)
+    return fork_devices(texts, devices_used, subscription.device_limit)
+
+
+def _build_fork_settings_text(texts, subscription, *, show_devices: bool, devices_used: str | int | None) -> str:
+    """Экран «Настройки подписки» под темой: заголовок и блок данных, по строке на факт.
+
+    Без «Стран» и без подсказки «Выберите, что изменить» — кнопки и так очевидны. Устройства
+    не показываются, если выбор устройств выключен (апстрим вырезает эту строку из шаблона).
+    """
+    traffic = fork_traffic_usage(texts, subscription.traffic_used_gb, subscription.traffic_limit_gb, bold_used=True)
+    data_lines = [texts.FORK_SUB_INFO_TRAFFIC.format(traffic=traffic)]
+    if show_devices:
+        data_lines.append(
+            texts.FORK_SUB_INFO_DEVICES.format(devices=_fork_devices_value(texts, subscription, devices_used))
+        )
+    return f'{texts.FORK_SUB_SETTINGS_TITLE}\n\n' + '\n'.join(data_lines)
+
+
+def _build_fork_subscription_text(
+    texts,
+    subscription,
+    *,
+    tariff=None,
+    show_devices: bool,
+    devices_used: str | int | None,
+    traffic_purchases=(),
+    subscription_link: str | None = None,
+    location_addon_line: str | None = None,
+) -> str:
+    """Экран «Подписка» под темой форка: блоки через пустую строку — статус, данные, ссылка.
+
+    Только при включённой теме (ключи FORK_*). У каждой строки данных своя иконка
+    (до 5 анимированных эмодзи на экран), без цитат и сплошного текста.
+    Устройства не показываются вовсе, если выбор устройств выключен (апстрим в этом случае
+    вырезает строку из шаблона). Ссылку передаёт вызывающий, только когда её можно показывать.
+    """
+    status = _fork_status_label(subscription, texts)
+    blocks = [f'<b>{status}</b>']
+
+    data_lines = []
+    period_line = _fork_period_line(texts, subscription, tariff, expiring=status == texts.FORK_SUB_STATUS_EXPIRING)
+    if period_line:
+        data_lines.append(period_line)
+
+    in_use = (getattr(subscription, 'actual_status', None) or '') in ('active', 'trial', 'limited')
+    if in_use:
+        traffic = fork_traffic_usage(texts, subscription.traffic_used_gb, subscription.traffic_limit_gb, bold_used=True)
+        data_lines.append(texts.FORK_SUB_INFO_TRAFFIC.format(traffic=traffic))
+        if traffic_purchases:
+            total_gb = sum(purchase.traffic_gb for purchase in traffic_purchases)
+            nearest = min(purchase.expires_at for purchase in traffic_purchases)
+            data_lines.append(
+                texts.FORK_SUB_PURCHASED_TRAFFIC.format(
+                    traffic=fork_traffic(texts, total_gb), date=format_local_datetime(nearest, '%d.%m.%Y')
+                )
+            )
+        if show_devices:
+            data_lines.append(
+                texts.FORK_SUB_INFO_DEVICES.format(devices=_fork_devices_value(texts, subscription, devices_used))
+            )
+        if location_addon_line:
+            data_lines.append(location_addon_line)
+    if data_lines:
+        blocks.append('\n'.join(data_lines))
+
+    if subscription_link:
+        blocks.append(texts.FORK_SUB_LINK.format(link=f'<code>{html.escape(subscription_link)}</code>'))
+
+    return '\n\n'.join(blocks)
+
+
+async def _active_traffic_purchases(db: AsyncSession, subscription) -> list:
+    """Действующие докупки трафика (только у тарифа с лимитом) — как в блоке апстрима."""
+    if not subscription.traffic_limit_gb or subscription.traffic_limit_gb <= 0:
+        return []
+    from sqlalchemy import select as sql_select
+
+    from app.database.models import TrafficPurchase
+
+    result = await db.execute(
+        sql_select(TrafficPurchase)
+        .where(TrafficPurchase.subscription_id == subscription.id)
+        .where(TrafficPurchase.expires_at > datetime.now(UTC))
+        .order_by(TrafficPurchase.expires_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def _location_addon_addon(db: AsyncSession, subscription):
+    if not settings.LOCATION_ADDON_ENABLED:
+        return None
+    try:
+        from app.services.location_addon import service as loc_addon
+
+        return await loc_addon.get_addon(db, subscription.id)
+    except Exception as error:
+        logger.warning('Премиум-локация: не удалось прочитать опцию для экрана подписки', error=error)
+        return None
+
+
+def _location_addon_line(texts, addon) -> str | None:
+    if addon is None:
+        return None
+    try:
+        from app.handlers.subscription.location_addon import subscription_line
+
+        return subscription_line(texts, addon)
+    except Exception as error:
+        logger.warning('Премиум-локация: не удалось показать опцию на экране подписки', error=error)
+        return None
 
 
 async def show_subscription_info(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
@@ -441,6 +579,39 @@ async def show_subscription_info(callback: types.CallbackQuery, db_user: User, d
         except Exception as e:
             logger.warning('Ошибка получения тарифа', error=e, exc_info=True)
 
+    if settings.PREMIUM_THEME_ENABLED:
+        # Тема форка: короткий экран без имени, баланса, серверов и цитат (см. _build_fork_subscription_text).
+        subscription_link = get_display_subscription_link(subscription)
+        show_link = actual_status in ('trial_active', 'paid_active') and not settings.should_hide_subscription_link()
+        from app.services.location_addon.service import is_paused
+
+        locaddon_addon = await _location_addon_addon(db, subscription)
+        message = _build_fork_subscription_text(
+            texts,
+            subscription,
+            tariff=tariff,
+            show_devices=show_devices,
+            devices_used=devices_used_str,
+            traffic_purchases=await _active_traffic_purchases(db, subscription),
+            subscription_link=subscription_link if show_link else None,
+            location_addon_line=_location_addon_line(texts, locaddon_addon),
+        )
+        await callback.message.edit_text(
+            message,
+            reply_markup=get_subscription_keyboard(
+                db_user.language,
+                has_subscription=True,
+                is_trial=subscription.is_trial,
+                subscription=subscription,
+                gift_enabled=gift_enabled,
+                multiple_tariffs=await fork_has_tariff_choice(db),
+                location_addon_paused=is_paused(locaddon_addon),
+            ),
+            parse_mode='HTML',
+        )
+        await callback.answer()
+        return
+
     # Определяем, суточный ли тариф для выбора шаблона
     is_daily_tariff = tariff and getattr(tariff, 'is_daily', False)
 
@@ -497,6 +668,10 @@ async def show_subscription_info(callback: types.CallbackQuery, db_user: User, d
         devices_used=devices_used_str,
         device_limit=device_limit_display,
     )
+
+    location_addon_line = _location_addon_line(texts, await _location_addon_addon(db, subscription))
+    if location_addon_line:
+        message += f'\n{location_addon_line}'
 
     if show_devices and devices_list:
         message += '\n\n' + texts.t(
@@ -4616,6 +4791,11 @@ def register_handlers(dp: Dispatcher):
     update_traffic_prices()
 
     dp.callback_query.register(show_subscription_info, F.data == 'menu_subscription')
+    # «Назад» без цвета: menu_subscription таблица темы красит в синий, back_* — нет.
+    dp.callback_query.register(show_subscription_info, F.data == 'back_to_subscription')
+    # Тема форка: подменю «Ещё» экрана подписки (меняет только кнопки).
+    dp.callback_query.register(show_subscription_more, F.data == 'sub_more')
+    register_location_addon_handlers(dp)
 
     # Multi-tariff: "My subscriptions" list and detail views
     from app.handlers.subscription.my_subscriptions import show_my_subscriptions, show_subscription_detail

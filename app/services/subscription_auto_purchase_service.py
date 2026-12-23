@@ -3466,6 +3466,10 @@ async def _process_single_cart(
         return await _auto_add_devices(db, user, cart_data, bot=bot, manual=manual)
     if cart_mode == 'add_traffic':
         return await _auto_add_traffic(db, user, cart_data, bot=bot, manual=manual)
+    if cart_mode in LOCATION_ADDON_CART_MODES:
+        from app.services.location_addon.cart import complete_from_cart
+
+        return await complete_from_cart(db, user, cart_data, bot=bot)
 
     logger.warning(
         'Автопокупка: неизвестный cart_mode, пропускаем',
@@ -3725,7 +3729,10 @@ async def _auto_purchase_gift(
     return True
 
 
-ADDON_CART_MODES = frozenset({'add_traffic', 'add_devices'})
+# Режимы корзины опции «Премиум-локация» — app/services/location_addon/cart.py
+# (копия, а не импорт: тот модуль тянет этот лениво, иначе цикл).
+LOCATION_ADDON_CART_MODES = frozenset({'location_addon', 'location_addon_topup'})
+ADDON_CART_MODES = frozenset({'add_traffic', 'add_devices'}) | LOCATION_ADDON_CART_MODES
 
 
 async def resume_addon_cart(

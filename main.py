@@ -27,6 +27,7 @@ from app.services.daily_subscription_service import daily_subscription_service
 from app.services.dpichecker.service import dpichecker_service
 from app.services.grace_access_runtime import grace_access_runtime
 from app.services.infra_billing.autorecord_service import infra_billing_autorecord_service
+from app.services.location_addon.usage_service import location_addon_usage_service
 from app.services.log_rotation_service import log_rotation_service
 from app.services.maintenance_service import maintenance_service
 from app.services.monitoring_service import monitoring_service
@@ -506,6 +507,22 @@ async def main():
             except Exception as e:
                 stage.warning(f'Ошибка запуска автоучёта оплат: {e}')
                 logger.error('❌ Ошибка запуска автоучёта оплат', error=e)
+
+        async with timeline.stage(
+            'Учёт премиум-локации',
+            '🛡',
+            success_message='Учёт премиум-локации запущен',
+        ) as stage:
+            try:
+                location_addon_usage_service.set_bot(bot)
+                await location_addon_usage_service.start()
+                if location_addon_usage_service.is_running():
+                    stage.log('Учёт премиум-локации запущен')
+                else:
+                    stage.skip('Учёт премиум-локации выключен настройками')
+            except Exception as e:
+                stage.warning(f'Ошибка запуска учёта премиум-локации: {e}')
+                logger.error('❌ Ошибка запуска учёта премиум-локации', error=e)
 
         if settings.is_log_rotation_enabled():
             async with timeline.stage(
@@ -1126,6 +1143,11 @@ async def main():
             await infra_billing_autorecord_service.stop()
         except Exception as e:
             logger.error('Ошибка остановки автоучёта оплат', error=e)
+
+        try:
+            await location_addon_usage_service.stop()
+        except Exception as e:
+            logger.error('Ошибка остановки учёта премиум-локации', error=e)
 
         if settings.is_log_rotation_enabled():
             logger.info('ℹ️ Остановка сервиса ротации логов...')

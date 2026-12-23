@@ -22,6 +22,7 @@ from app.database.crud.tariff import (
     update_tariff,
 )
 from app.database.models import PromoGroup, Subscription, SubscriptionStatus, Tariff, Transaction, TransactionType, User
+from app.services.location_addon.squads import with_addon_squads
 from app.services.panel_sync import patch_panel_squads
 from app.services.tariff_squad_sync import sync_tariff_squads_in_background
 
@@ -745,7 +746,7 @@ async def sync_tariff_squads(
                     await patch_panel_squads(
                         api,
                         user_id=remnawave_id,
-                        squads=new_squads,
+                        squads=with_addon_squads(new_squads, sub),
                         external_squad_uuid=ext_squad_uuid,
                         update_call=lambda **kwargs: update_panel_user_grace_safe(api, sub.id, **kwargs),
                     )

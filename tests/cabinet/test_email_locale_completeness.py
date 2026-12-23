@@ -31,7 +31,9 @@ def test_real_email_body_and_editor_metadata_are_localized(meta, language):
         ru = _get_default_template(meta['type'], 'ru', context)
         assert content != extract_content_fragment(ru['body_html']), f'{meta["type"]} falls back to RU'
     if language == 'fa':
-        assert re.search(r'[\u0600-\u06ff]', rendered['subject'])
+        # Форк: тема location_addon приходит в контексте уже переведённой ботом (слоя fa у форка нет).
+        if meta['type'] != 'location_addon':
+            assert re.search(r'[\u0600-\u06ff]', rendered['subject'])
         assert '<html lang="fa" dir="rtl">' in rendered['body_html']
     editor = _get_default_template(meta['type'], language, _placeholder_context(meta['type']))
     english = _get_default_template(meta['type'], 'en', _placeholder_context(meta['type']))

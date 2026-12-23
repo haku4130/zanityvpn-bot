@@ -48,6 +48,12 @@ EXEMPT: dict[str, str] = {
     'app/services/subscription_auto_purchase_service.py::_auto_purchase_daily_tariff': (
         'суточный тариф: срок «сейчас + сутки», сквады тарифа'
     ),
+    'app/services/location_addon/service.py::start_period': (
+        'форк: срок опции «Премиум-локация» (location_addons), не подписки; от «сейчас»'
+    ),
+    'app/services/location_addon/service.py::resume': (
+        'форк: снятие паузы опции «Премиум-локация» — «сейчас + замороженный остаток», срок опции, не подписки'
+    ),
 }
 
 

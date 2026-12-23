@@ -864,6 +864,45 @@ async def show_users_statistics(callback: types.CallbackQuery, db_user: User, db
     await callback.answer()
 
 
+async def _location_addon_block(
+    db: AsyncSession, subscription, user_id: int, sid: str
+) -> tuple[str, types.InlineKeyboardButton] | None:
+    """Строка карточки и кнопка опции «Премиум-локация» (если опция настроена)."""
+    from app.localization.texts import get_texts
+    from app.services.location_addon import service as loc_addon
+    from app.services.location_addon.texts import days_text
+
+    if not loc_addon.is_configured():
+        return None
+    addon = await loc_addon.get_addon(db, subscription.id)
+    if loc_addon.is_running(addon):
+        state = 'включена' if addon.status == loc_addon.STATUS_ACTIVE else 'ГБ исчерпаны'
+        used = (addon.used_bytes or 0) / loc_addon.GB
+        limit = loc_addon.limit_bytes(addon) / loc_addon.GB
+        line = (
+            f'\n<b>Премиум-локация:</b> {state}, {used:.1f}/{limit:g} ГБ, до {format_datetime(addon.end_date)}'
+            f'{" (выдана)" if addon.source == "admin" else ""}\n'
+        )
+        button = types.InlineKeyboardButton(
+            text='💎 Снять премиум-локацию', callback_data=f'admin_locaddon_revoke_{user_id}{sid}'
+        )
+    elif loc_addon.is_paused(addon):
+        days = days_text(get_texts('ru'), int(addon.paused_remaining_seconds or 0))
+        used = (addon.used_bytes or 0) / loc_addon.GB
+        limit = loc_addon.limit_bytes(addon) / loc_addon.GB
+        line = f'\n<b>Премиум-локация:</b> на паузе, осталось {days}, {used:.1f}/{limit:g} ГБ\n'
+        button = types.InlineKeyboardButton(
+            text='💎 Снять премиум-локацию', callback_data=f'admin_locaddon_revoke_{user_id}{sid}'
+        )
+    else:
+        line = f'\n<b>Премиум-локация:</b> {"нет" if addon is None else addon.status}\n'
+        button = types.InlineKeyboardButton(
+            text=f'💎 Выдать премиум-локацию на {loc_addon.period_days()} дн.',
+            callback_data=f'admin_locaddon_grant_{user_id}{sid}',
+        )
+    return line, button
+
+
 async def _render_user_subscription_overview(
     callback: types.CallbackQuery,
     db: AsyncSession,
@@ -1026,6 +1065,10 @@ async def _render_user_subscription_overview(
         else:
             text += texts.t('ADMIN_USERS_PROFILE_021', '\n<b>Подключенные серверы:</b> отсутствуют\n')
 
+        locaddon_row = await _location_addon_block(db, subscription, user_id, _sid)
+        if locaddon_row:
+            text += locaddon_row[0]
+
         keyboard = [
             [
                 types.InlineKeyboardButton(
@@ -1074,6 +1117,8 @@ async def _render_user_subscription_overview(
                 ),
             ],
         ]
+        if locaddon_row:
+            keyboard.append([locaddon_row[1]])
 
         # Кнопки тарифов в режиме тарифов
         if settings.is_tariffs_mode():
@@ -1188,6 +1233,34 @@ def _extract_admin_sub_context(callback_data: str) -> tuple[int, int | None]:
     else:
         user_id = int(parts[-1])
     return user_id, subscription_id
+
+
+@admin_required
+@error_handler
+async def toggle_user_location_addon(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
+    """Выдать (бесплатно, без автопродления) или снять опцию «Премиум-локация»."""
+    from app.database.crud.subscription import get_subscription_by_id_for_user
+    from app.services.location_addon import service as loc_addon
+
+    user_id, subscription_id = _extract_admin_sub_context(callback.data)
+    if subscription_id:
+        subscription = await get_subscription_by_id_for_user(db, subscription_id, user_id)
+    else:
+        profile = await UserService().get_user_profile(db, user_id)
+        subscription = profile['subscription'] if profile else None
+    if subscription is None or not loc_addon.is_configured():
+        await callback.answer('❌ Подписка не найдена или опция не настроена', show_alert=True)
+        return
+
+    if callback.data.startswith('admin_locaddon_grant_'):
+        await loc_addon.admin_grant(db, subscription)
+        note = '✅ Премиум-локация выдана'
+    else:
+        await loc_addon.admin_revoke(db, subscription)
+        note = '✅ Премиум-локация снята'
+    logger.info('Админ изменил опцию премиум-локации', admin_id=db_user.id, user_id=user_id, action=note)
+    await _render_user_subscription_overview(callback, db, user_id, subscription_id)
+    await callback.answer(note)
 
 
 @admin_required
@@ -7573,6 +7646,11 @@ def register_handlers(dp: Dispatcher):
     dp.callback_query.register(show_users_statistics, F.data == 'admin_users_stats')
 
     dp.callback_query.register(show_user_subscription, F.data.startswith('admin_user_subscription_'))
+
+    dp.callback_query.register(
+        toggle_user_location_addon,
+        F.data.startswith('admin_locaddon_grant_') | F.data.startswith('admin_locaddon_revoke_'),
+    )
 
     dp.callback_query.register(admin_select_user_subscription, F.data.startswith('admin_user_sub_select_'))
 

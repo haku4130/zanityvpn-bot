@@ -177,6 +177,24 @@ TEMPLATE_TYPES = [
         'context_vars': ['allowed', 'hours', 'traffic_gb', 'until', 'reason', 'tariff_name'],
     },
     {
+        'type': 'location_addon',
+        'label': {
+            'ru': 'Премиум-локация',
+            'en': 'Premium location',
+            'zh': '高级节点',
+            'ua': 'Преміум-локація',
+            'fa': 'موقعیت ویژه',
+        },
+        'description': {
+            'ru': 'Опция «Премиум-локация»: 80 % ГБ, ГБ закончились, продление, напоминание, окончание срока',
+            'en': 'Premium location add-on: 80% of GB used, GB ran out, renewal, reminder, expiry',
+            'zh': '高级节点附加项：流量用到 80%、流量用完、续订、提醒、到期',
+            'ua': 'Опція «Преміум-локація»: 80 % ГБ, ГБ закінчились, продовження, нагадування, кінець строку',
+            'fa': 'افزونه «موقعیت ویژه»: ۸۰٪ حجم، پایان حجم، تمدید، یادآوری، پایان مدت',
+        },
+        'context_vars': ['title', 'message'],
+    },
+    {
         'type': 'balance_topup',
         'label': {
             'ru': 'Пополнение баланса',
@@ -904,6 +922,11 @@ SAMPLE_LAYOUT_CONTENT = (
 )
 
 SAMPLE_CONTEXTS: dict[str, dict[str, Any]] = {
+    'location_addon': {
+        'title': 'ГБ премиум-локации закончились',
+        'message': 'Локация «💎 Премиум» отключена, остальные работают как обычно. '
+        'Докупите 20 ГБ за 50 ₽, чтобы вернуть её.',
+    },
     'promo_group_auto_assigned': {
         'group_name': 'Продвинутый',
         'total_spent': '5 000 ₽',

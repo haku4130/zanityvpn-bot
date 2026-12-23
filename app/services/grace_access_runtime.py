@@ -69,6 +69,7 @@ from app.services.grace_access_service import (
     panel_matches_overlay,
     traffic_reset_ended_limited_incident,
 )
+from app.services.location_addon.squads import with_addon_squads
 from app.services.panel_sync import is_subscription_live, panel_date_is_closing, panel_expire_at
 from app.services.panel_sync.payload import resolve_panel_status
 
@@ -1989,7 +1990,7 @@ def _subscription_to_billing(subscription: Subscription) -> GraceBillingState:
         traffic_limit_bytes=traffic_limit_gb * 1024**3,
         used_traffic_bytes=int(traffic_used_gb * 1024**3),
         device_limit=subscription.device_limit,
-        squad_uuids=_string_tuple(subscription.connected_squads),
+        squad_uuids=_string_tuple(with_addon_squads(subscription.connected_squads, subscription)),
         external_squad_uuid=(tariff.external_squad_uuid if tariff else None),
         is_trial=bool(subscription.is_trial or subscription.status == SubscriptionStatus.TRIAL.value),
         is_daily=bool(tariff and tariff.is_daily),

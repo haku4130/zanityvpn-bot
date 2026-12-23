@@ -62,6 +62,7 @@ class EmailNotificationTemplates:
             NotificationType.SUBSCRIPTION_RENEWED: self._subscription_renewed_template,
             NotificationType.GRACE_ACCESS_GRANTED: self._grace_access_granted_template,
             NotificationType.GRACE_ACCESS_ENDED: self._grace_access_ended_template,
+            NotificationType.LOCATION_ADDON: self._location_addon_template,
             NotificationType.SUBSCRIPTION_ACTIVATED: self._subscription_activated_template,
             NotificationType.WINBACK_EXPIRED_1D: self._winback_expired_1d_template,
             NotificationType.WINBACK_DISCOUNT: self._winback_discount_template,
@@ -989,6 +990,17 @@ class EmailNotificationTemplates:
 
     def _grace_access_ended_template(self, language: str, context: dict[str, Any]) -> dict[str, str]:
         return self._grace_access_email('ended', language, context)
+
+    def _location_addon_template(self, language: str, context: dict[str, Any]) -> dict[str, str]:
+        """Уведомление опции «Премиум-локация»: текст уже на языке пользователя."""
+        fallback = {'ru': 'Премиум-локация', 'en': 'Premium location'}
+        title = str(context.get('title') or fallback.get(language, fallback['ru']))
+        message = html.escape(str(context.get('message', ''))).replace('\n', '<br>')
+        body = f'<h2>{html.escape(title)}</h2><div class="highlight"><p>{message}</p></div>{self._get_cabinet_button(language)}'
+        return {
+            'subject': title.replace('\n', ' '),
+            'body_html': self._get_base_template(body, language),
+        }
 
     def _winback_expired_1d_template(self, language: str, context: dict[str, Any]) -> dict[str, str]:
         """Email: subscription lapsed 1 day ago (email-only users)."""
