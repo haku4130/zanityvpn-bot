@@ -28,6 +28,7 @@ from app.database.crud.transaction import create_transaction
 from app.database.crud.user import subtract_user_balance
 from app.database.database import AsyncSessionLocal
 from app.database.models import PaymentMethod, Tariff, Transaction, TransactionType, User
+from app.localization.fork_text import fork_device_count, fork_period, fork_text, fork_traffic
 from app.localization.texts import Texts, get_texts
 from app.services.admin_notification_service import AdminNotificationService
 from app.services.panel_sync import should_create_panel_account
@@ -35,7 +36,7 @@ from app.services.subscription_service import SubscriptionService
 from app.services.tariff_switch_policy import remaining_days_for_switch, should_reset_used_traffic
 from app.services.user_cart_service import user_cart_service
 from app.utils.decorators import error_handler
-from app.utils.formatting import format_period, format_price_kopeks, format_traffic
+from app.utils.formatting import format_period, format_price_kopeks, format_traffic, shorten_text as _shorten
 from app.utils.fsm_selection import mutate_fsm_if_current
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
 from app.utils.pricing_utils import calculate_period_device_cost
@@ -46,9 +47,37 @@ from app.utils.subscription_utils import (
     resolve_tariff_purchase_device_limit,
     resolve_tariff_renewal_device_limit,
 )
+from app.utils.timezone import format_local_datetime
 
 
 logger = structlog.get_logger(__name__)
+
+
+def _traffic_label(texts, traffic_gb) -> str:
+    """Трафик тарифа для экрана: под темой форка «50 ГБ»/«∞» на языке пользователя, иначе как у апстрима."""
+    if settings.PREMIUM_THEME_ENABLED:
+        return fork_traffic(texts, traffic_gb)
+    return format_traffic(traffic_gb, language=texts.language)
+
+
+def _period_label(texts, days: int) -> str:
+    """Срок для экрана: под темой форка — шаблон форка на языке пользователя, иначе склонение апстрима."""
+    if settings.PREMIUM_THEME_ENABLED:
+        return fork_period(texts, days)
+    return format_period(days, language=texts.language)
+
+
+def _discounted_price_text(texts, price: int, percent: int) -> str:
+    """Цена на кнопке срока со скидкой: под темой «179.10 ₽ · −10%», иначе «179.10 ₽ 🔥−10%» как у апстрима."""
+    return fork_text(texts, 'FORK_PRICE_DISCOUNTED', '{price} 🔥−{percent}%').format(
+        price=format_price_kopeks(price), percent=percent
+    )
+
+
+# Описание тарифа в подписи к фото делит 1024 знака с остальным экраном: в списке из нескольких
+# тарифов оно короткое, на экране одного тарифа — подлиннее.
+_LIST_DESCRIPTION_LIMIT = 100
+_INFO_DESCRIPTION_LIMIT = 300
 
 
 async def _persist_failed_refund(
@@ -226,6 +255,56 @@ def _get_user_period_discount(db_user: User, period_days: int) -> tuple[int, int
     return group_discount, personal_discount, display_combined
 
 
+def _fork_tariffs_list_text(
+    texts,
+    tariffs: list[Tariff],
+    db_user: User | None,
+    has_period_discounts: bool,
+    purchased_tariff_ids: set[int] | None,
+    *,
+    with_descriptions: bool = True,
+) -> str:
+    """Список тарифов под темой форка: заголовок, при скидках по срокам — подсказка, по строке на тариф."""
+    purchased_tariff_ids = purchased_tariff_ids or set()
+    lines = [texts.TARIFF_PURCHASE_LIST_TITLE, '']
+    if has_period_discounts:
+        lines.extend([texts.TARIFF_PURCHASE_PERIOD_DISCOUNTS_HINT, ''])
+
+    for tariff in tariffs:
+        price_text = ''
+        if getattr(tariff, 'is_daily', False):
+            price_text = texts.t('TARIFF_PURCHASE_PRICE_PER_DAY', '🔄 {price}/день{icon}').format(
+                price=format_price_kopeks(getattr(tariff, 'daily_price_kopeks', 0), compact=True), icon=''
+            )
+        else:
+            prices = tariff.period_prices or {}
+            if prices:
+                min_period = min(prices.keys(), key=int)
+                min_price = prices[min_period]
+                if db_user:
+                    group_pct, offer_pct, discount_percent = _get_user_period_discount(db_user, int(min_period))
+                    if discount_percent > 0:
+                        min_price = _apply_promo_discount(min_price, group_pct, offer_pct)
+                price_text = texts.t('TARIFF_PURCHASE_PRICE_FROM', 'от {price}{icon}').format(
+                    price=format_price_kopeks(min_price), icon=''
+                )
+
+        mark = ' ✅' if tariff.id in purchased_tariff_ids else ''
+        lines.append(
+            texts.FORK_TARIFF_LIST_ROW.format(
+                name=f'{html.escape(tariff.name)}{mark}',
+                traffic=_traffic_label(texts, tariff.traffic_limit_gb),
+                devices=tariff.device_limit,
+                price=price_text,
+            )
+        )
+        if with_descriptions and tariff.description:
+            lines.append(f'<i>{html.escape(_shorten(tariff.description, _LIST_DESCRIPTION_LIMIT))}</i>')
+        lines.append('')
+
+    return '\n'.join(lines).rstrip()
+
+
 def format_tariffs_list_text(
     tariffs: list[Tariff],
     db_user: User | None = None,
@@ -234,6 +313,17 @@ def format_tariffs_list_text(
 ) -> str:
     """Форматирует текст со списком тарифов для отображения."""
     texts = get_texts(db_user.language if db_user else 'ru')
+    if settings.PREMIUM_THEME_ENABLED:
+        from app.utils.message_patch import caption_exceeds_telegram_limit
+
+        text = _fork_tariffs_list_text(texts, tariffs, db_user, has_period_discounts, purchased_tariff_ids)
+        if caption_exceeds_telegram_limit(text):
+            # Список уходит подписью к логотипу (1024 знака): без описаний он вмещает больше тарифов.
+            text = _fork_tariffs_list_text(
+                texts, tariffs, db_user, has_period_discounts, purchased_tariff_ids, with_descriptions=False
+            )
+        return text
+
     lines = [texts.t('TARIFF_PURCHASE_LIST_TITLE', '📦 <b>Выберите тариф</b>')]
     if purchased_tariff_ids is None:
         purchased_tariff_ids = set()
@@ -316,6 +406,8 @@ def get_tariffs_keyboard(
             title = f'✅ {tariff.name}'
         elif getattr(tariff, 'is_highlighted', False):
             title = f'{badge} · {tariff.name}'
+        elif settings.PREMIUM_THEME_ENABLED:
+            title = _tariff_name_button(texts, tariff)
         else:
             title = tariff.name
         buttons.append([InlineKeyboardButton(text=title, callback_data=f'tariff_select:{tariff.id}')])
@@ -334,7 +426,7 @@ def _period_button_text(tariff: Tariff, period: int, price_text: str, texts) -> 
     В инлайн-кнопку рамку не нарисовать, поэтому выделение — подпись в начале
     текста: она видна до цены и не теряется среди остальных строк.
     """
-    label = f'{format_period(period, language=texts.language)} — {price_text}'
+    label = f'{_period_label(texts, period)} — {price_text}'
     if tariff.highlight_period_days is not None and int(tariff.highlight_period_days) == period:
         return f'{texts.t("TARIFF_PERIOD_BEST_VALUE_BADGE", "⭐ выгодно")} · {label}'
     return label
@@ -362,7 +454,7 @@ def get_tariff_periods_keyboard(
 
         if discount_percent > 0:
             price = _apply_promo_discount(price, group_pct, offer_pct)
-            price_text = f'{format_price_kopeks(price)} 🔥−{discount_percent}%'
+            price_text = _discounted_price_text(texts, price, discount_percent)
         else:
             price_text = format_price_kopeks(price)
 
@@ -396,7 +488,7 @@ def get_tariff_periods_keyboard_with_traffic(
 
         if discount_percent > 0:
             price = _apply_promo_discount(price, group_pct, offer_pct)
-            price_text = f'{format_price_kopeks(price)} 🔥−{discount_percent}%'
+            price_text = _discounted_price_text(texts, price, discount_percent)
         else:
             price_text = format_price_kopeks(price)
 
@@ -497,11 +589,19 @@ def get_tariff_insufficient_balance_keyboard(
             if row and all((button.callback_data or '').startswith('topup_amount|') for button in row)
         ]
         if payment_rows:
+            if settings.PREMIUM_THEME_ENABLED:
+                # Главное действие экрана — первый способ оплаты: ровно одна зелёная кнопка.
+                payment_rows[0][0] = payment_rows[0][0].model_copy(update={'style': 'success'})
             return InlineKeyboardMarkup(inline_keyboard=[*payment_rows, *sbp_rows, [back_button]])
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=texts.t('BALANCE_TOPUP', '💳 Пополнить баланс'), callback_data='balance_topup')],
+            [
+                InlineKeyboardButton(
+                    text=fork_text(texts, 'FORK_BUTTON_TOPUP', texts.t('BALANCE_TOPUP', '💳 Пополнить баланс')),
+                    callback_data='balance_topup',
+                )
+            ],
             *sbp_rows,
             [back_button],
         ]
@@ -550,11 +650,19 @@ def get_tariff_extend_insufficient_balance_keyboard(
             if row and all((button.callback_data or '').startswith('topup_amount|') for button in row)
         ]
         if payment_rows:
+            if settings.PREMIUM_THEME_ENABLED:
+                # Главное действие экрана — первый способ оплаты: ровно одна зелёная кнопка.
+                payment_rows[0][0] = payment_rows[0][0].model_copy(update={'style': 'success'})
             return InlineKeyboardMarkup(inline_keyboard=[*payment_rows, [back_button]])
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=texts.t('BALANCE_TOPUP', '💳 Пополнить баланс'), callback_data='balance_topup')],
+            [
+                InlineKeyboardButton(
+                    text=fork_text(texts, 'FORK_BUTTON_TOPUP', texts.t('BALANCE_TOPUP', '💳 Пополнить баланс')),
+                    callback_data='balance_topup',
+                )
+            ],
             [back_button],
         ]
     )
@@ -614,20 +722,28 @@ def format_tariff_info_for_user(
     """Форматирует информацию о тарифе для пользователя."""
     texts = get_texts(language)
 
-    traffic = format_traffic(tariff.traffic_limit_gb, language=texts.language)
+    traffic = _traffic_label(texts, tariff.traffic_limit_gb)
 
     text = texts.t(
         'TARIFF_PURCHASE_INFO',
         '📦 <b>{name}</b>\n\n<b>Параметры:</b>\n• Трафик: {traffic}\n• Устройств: {devices}\n',
     ).format(name=html.escape(tariff.name), traffic=traffic, devices=tariff.device_limit)
 
-    if tariff.description:
-        text += f'\n📝 {html.escape(tariff.description)}\n'
-
+    discount_text = ''
     if discount_percent > 0:
-        text += texts.t('TARIFF_PURCHASE_YOUR_DISCOUNT', '\n🎁 <b>Ваша скидка: {percent}%</b>\n').format(
+        discount_text = texts.t('TARIFF_PURCHASE_YOUR_DISCOUNT', '\n🎁 <b>Ваша скидка: {percent}%</b>\n').format(
             percent=discount_percent
         )
+
+    if settings.PREMIUM_THEME_ENABLED:
+        # Скидка — строка данных, поэтому идёт до описания: блок данных, затем описание отдельным блоком.
+        text += discount_text
+        if tariff.description:
+            text += f'\n\n<i>{html.escape(_shorten(tariff.description, _INFO_DESCRIPTION_LIMIT))}</i>'
+    else:
+        if tariff.description:
+            text += f'\n📝 {html.escape(tariff.description)}\n'
+        text += discount_text
 
     # Для суточных тарифов не показываем выбор периода
     is_daily = getattr(tariff, 'is_daily', False)
@@ -1907,35 +2023,16 @@ async def _confirm_tariff_checkout(callback, state, db_user, db, tariff, period)
         target_subscription_id=subscription.id,
     )
     await callback.message.edit_text(
-        texts.t(
-            'TARIFF_PURCHASE_SUCCESS',
-            '🎉 <b>Подписка успешно оформлена!</b>\n\n'
-            '📦 Тариф: <b>{name}</b>\n'
-            '📊 Трафик: {traffic}\n'
-            '📱 Устройств: {devices}\n'
-            '📅 Период: {period}\n'
-            '💰 Списано: {price}\n\n'
-            'Перейдите в раздел «Подписка» для подключения.',
-        ).format(
-            name=html.escape(tariff.name),
-            traffic=format_traffic(subscription.traffic_limit_gb, language=texts.language),
+        _purchase_success_text(
+            texts,
+            tariff,
+            period,
+            abs(payment.amount_kopeks),
+            getattr(subscription, 'end_date', None),
+            traffic_gb=subscription.traffic_limit_gb,
             devices=subscription.device_limit,
-            period=format_period(period, language=texts.language),
-            price=format_price_kopeks(abs(payment.amount_kopeks)),
         ),
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=texts.t('MY_SUBSCRIPTION_BUTTON', '📱 Моя подписка'),
-                        callback_data=f'sm:{subscription.id}'
-                        if settings.is_multi_tariff_enabled()
-                        else 'menu_subscription',
-                    )
-                ],
-                [InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')],
-            ]
-        ),
+        reply_markup=_purchase_success_keyboard(texts, subscription),
         parse_mode='HTML',
     )
     return True
@@ -2129,8 +2226,6 @@ async def select_tariff_period(
     # Проверяем баланс
     user_balance = db_user.balance_kopeks or 0
 
-    traffic = format_traffic(tariff.traffic_limit_gb, language=texts.language)
-
     confirm_keyboard = await _bind_tariff_purchase_keyboard(
         get_tariff_confirm_keyboard(tariff_id, period, db_user.language),
         tariff=tariff,
@@ -2143,33 +2238,9 @@ async def select_tariff_period(
     )
     if user_balance >= final_price:
         # Показываем подтверждение
-        discount_text = ''
-        if discount_percent > 0:
-            discount_text = texts.t(
-                'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
-            ).format(percent=discount_percent, amount=format_price_kopeks(total_discount))
-
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_PURCHASE_CONFIRM',
-                '✅ <b>Подтверждение покупки</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📊 Трафик: {traffic}\n'
-                '📱 Устройств: {devices}\n'
-                '📅 Период: {period}\n'
-                '{discount}\n'
-                '💰 <b>Итого: {total}</b>\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                'После оплаты: {after}',
-            ).format(
-                name=html.escape(tariff.name),
-                traffic=traffic,
-                devices=shown_device_limit,
-                period=format_period(period, language=texts.language),
-                discount=discount_text,
-                total=format_price_kopeks(final_price),
-                balance=format_price_kopeks(user_balance),
-                after=format_price_kopeks(user_balance - final_price),
+            _purchase_confirm_text(
+                texts, tariff, shown_device_limit, period, discount_percent, total_discount, final_price, user_balance
             ),
             reply_markup=confirm_keyboard,
             parse_mode='HTML',
@@ -2230,21 +2301,7 @@ async def select_tariff_period(
         ]
         insufficient_keyboard.inline_keyboard[0:0] = device_rows
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_PURCHASE_INSUFFICIENT',
-                '❌ <b>Недостаточно средств</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📅 Период: {period}\n'
-                '💰 Стоимость: {price}\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                '⚠️ Не хватает: <b>{missing}</b>',
-            ).format(
-                name=html.escape(tariff.name),
-                period=format_period(period, language=texts.language),
-                price=format_price_kopeks(final_price),
-                balance=format_price_kopeks(user_balance),
-                missing=format_price_kopeks(missing),
-            )
+            _tariff_insufficient_text(texts, tariff, period, final_price, user_balance, still=False)
             + texts.t(
                 'TARIFF_PURCHASE_CART_SAVED_HINT',
                 '\n\n🛒 <i>Корзина сохранена! После пополнения баланса подписка будет оформлена автоматически.</i>',
@@ -2694,7 +2751,7 @@ def get_tariff_extend_keyboard(
         has_discount = price < total_original and total_original > 0
         if has_discount:
             combined_pct = round((1 - price / total_original) * 100)
-            price_text = f'{format_price_kopeks(price)} 🔥−{combined_pct}%'
+            price_text = _discounted_price_text(texts, price, combined_pct)
         else:
             price_text = format_price_kopeks(price)
 
@@ -2742,6 +2799,274 @@ def get_tariff_extend_confirm_keyboard(
                 )
             ],
             [InlineKeyboardButton(text=texts.BACK, callback_data='subscription_extend')],
+        ]
+    )
+
+
+def _buy_tariff_button(texts) -> InlineKeyboardButton:
+    """«Купить тариф» на экране, где смена невозможна: единственное действие, под темой зелёное."""
+    return InlineKeyboardButton(
+        text=texts.t('BUY_TARIFF_BUTTON', '📦 Купить тариф'),
+        callback_data='menu_buy',
+        style='success' if settings.PREMIUM_THEME_ENABLED else None,
+    )
+
+
+def _tariff_name_button(texts, tariff: Tariff) -> str:
+    """Подпись кнопки выбора тарифа при продлении подписки без тарифа."""
+    return fork_text(texts, 'FORK_BUTTON_TARIFF_NAME', '📦 {name}').format(name=tariff.name)
+
+
+def _extend_title_text(texts, tariff: Tariff, devices, discount_hint: str) -> str:
+    """Экран выбора срока продления. Под темой — ключ форка без названия тарифа (оно у всех одно)."""
+    template = fork_text(
+        texts,
+        'FORK_EXTEND_TITLE',
+        texts.t(
+            'TARIFF_RENEW_TITLE',
+            '🔄 <b>Продление подписки</b>{discount_hint}\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📊 Трафик: {traffic}\n'
+            '📱 Устройств: {devices}\n\n'
+            'Выберите период продления:',
+        ),
+    )
+    # Лишние kwargs str.format игнорирует: один вызов обслуживает оба шаблона.
+    return template.format(
+        discount_hint=discount_hint,
+        name=html.escape(tariff.name),
+        traffic=_traffic_label(texts, tariff.traffic_limit_gb),
+        devices=devices,
+    )
+
+
+def _extend_confirm_text(
+    texts,
+    tariff: Tariff,
+    devices,
+    period: int,
+    discount_percent: int,
+    discount_kopeks: int,
+    total: int,
+    balance: int,
+) -> str:
+    """Подтверждение продления (и после выбора срока, и после возврата к корзине)."""
+    discount_text = ''
+    if discount_percent > 0:
+        discount_text = texts.t('TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})').format(
+            percent=discount_percent, amount=format_price_kopeks(discount_kopeks)
+        )
+    template = fork_text(
+        texts,
+        'FORK_EXTEND_CONFIRM',
+        texts.t(
+            'TARIFF_RENEW_CONFIRM',
+            '✅ <b>Подтверждение продления</b>\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📊 Трафик: {traffic}\n'
+            '📱 Устройств: {devices}\n'
+            '📅 Период: {period}\n'
+            '{discount}\n'
+            '💰 <b>К оплате: {total}</b>\n\n'
+            '💳 Ваш баланс: {balance}\n'
+            'После оплаты: {after}',
+        ),
+    )
+    # Лишние kwargs str.format игнорирует: один вызов обслуживает оба шаблона.
+    return template.format(
+        name=html.escape(tariff.name),
+        traffic=_traffic_label(texts, tariff.traffic_limit_gb),
+        devices=devices,
+        period=_period_label(texts, period),
+        discount=discount_text,
+        total=format_price_kopeks(total),
+        balance=format_price_kopeks(balance),
+        after=format_price_kopeks(balance - total),
+    )
+
+
+def _purchase_confirm_text(
+    texts,
+    tariff: Tariff,
+    devices,
+    period: int,
+    discount_percent: int,
+    discount_kopeks: int,
+    total: int,
+    balance: int,
+) -> str:
+    """Подтверждение покупки (и после выбора срока, и после возврата к корзине)."""
+    discount_text = ''
+    if discount_percent > 0:
+        discount_text = texts.t('TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})').format(
+            percent=discount_percent, amount=format_price_kopeks(discount_kopeks)
+        )
+    template = fork_text(
+        texts,
+        'FORK_PURCHASE_CONFIRM',
+        texts.t(
+            'TARIFF_PURCHASE_CONFIRM',
+            '✅ <b>Подтверждение покупки</b>\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📊 Трафик: {traffic}\n'
+            '📱 Устройств: {devices}\n'
+            '📅 Период: {period}\n'
+            '{discount}\n'
+            '💰 <b>Итого: {total}</b>\n\n'
+            '💳 Ваш баланс: {balance}\n'
+            'После оплаты: {after}',
+        ),
+    )
+    # Число устройств влияет на цену, поэтому под темой оно видно, когда отличается от тарифного.
+    # Ноль (лимита нет, HWID выключен) — не число устройств: «· 0 устройств» не пишем.
+    devices_note = ''
+    if settings.PREMIUM_THEME_ENABLED and devices and devices != tariff.device_limit:
+        devices_note = f' · {fork_device_count(texts, int(devices))}'
+    # Лишние kwargs str.format игнорирует: один вызов обслуживает оба шаблона.
+    return template.format(
+        name=html.escape(tariff.name),
+        traffic=_traffic_label(texts, tariff.traffic_limit_gb),
+        devices=devices,
+        devices_note=devices_note,
+        period=_period_label(texts, period),
+        discount=discount_text,
+        total=format_price_kopeks(total),
+        balance=format_price_kopeks(balance),
+        after=format_price_kopeks(balance - total),
+    )
+
+
+def _purchase_success_text(
+    texts, tariff: Tariff, period: int, price: int, end_date, traffic_gb=None, devices=None
+) -> str:
+    """Подписка оформлена. Под темой в тексте есть дата окончания, которой в ключе апстрима нет.
+
+    ``traffic_gb`` — трафик, с которым оформлена подписка (у тарифа с настраиваемым трафиком он не равен
+    лимиту тарифа); по умолчанию берётся лимит тарифа.
+    """
+    template = texts.t(
+        'TARIFF_PURCHASE_SUCCESS',
+        '🎉 <b>Подписка успешно оформлена!</b>\n\n'
+        '📦 Тариф: <b>{name}</b>\n'
+        '📊 Трафик: {traffic}\n'
+        '📱 Устройств: {devices}\n'
+        '📅 Период: {period}\n'
+        '💰 Списано: {price}\n\n'
+        'Перейдите в раздел «Подписка» для подключения.',
+    )
+    if settings.PREMIUM_THEME_ENABLED and end_date:
+        template = texts.FORK_PURCHASE_SUCCESS
+    return template.format(
+        name=html.escape(tariff.name),
+        traffic=_traffic_label(texts, tariff.traffic_limit_gb if traffic_gb is None else traffic_gb),
+        devices=tariff.device_limit if devices is None else devices,
+        period=_period_label(texts, period),
+        price=format_price_kopeks(price),
+        date=format_local_datetime(end_date, '%d.%m.%Y') if settings.PREMIUM_THEME_ENABLED and end_date else '',
+    )
+
+
+def _purchase_success_keyboard(texts, subscription) -> InlineKeyboardMarkup:
+    """«Моя подписка» и «Назад» под сообщением об оформлении.
+
+    Под темой, если у подписки есть ссылка, главная кнопка — «Подключиться» (по CONNECT_BUTTON_MODE,
+    зелёная), а «Моя подписка» ей не нужна; без ссылки «Моя подписка» остаётся единственной зелёной.
+    """
+    back_row = [InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')]
+    if settings.PREMIUM_THEME_ENABLED:
+        from app.keyboards.inline import _fork_connect_button
+        from app.utils.subscription_utils import get_display_subscription_link
+
+        if subscription and get_display_subscription_link(subscription):
+            return InlineKeyboardMarkup(
+                inline_keyboard=[[_fork_connect_button(texts, subscription, 'success')], back_row]
+            )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=texts.t('MY_SUBSCRIPTION_BUTTON', '📱 Моя подписка'),
+                    callback_data=f'sm:{subscription.id}'
+                    if settings.is_multi_tariff_enabled() and subscription
+                    else 'menu_subscription',
+                    style='success' if settings.PREMIUM_THEME_ENABLED else None,
+                )
+            ],
+            back_row,
+        ]
+    )
+
+
+def _tariff_insufficient_text(texts, tariff: Tariff, period: int, price: int, balance: int, *, still: bool) -> str:
+    """«Не хватает средств» при продлении: сразу после выбора срока или после пополнения (``still``)."""
+    if still:
+        template = texts.t(
+            'TARIFF_PURCHASE_STILL_INSUFFICIENT',
+            '❌ <b>Все еще недостаточно средств</b>\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📅 Период: {period}\n'
+            '💰 Стоимость: {price}\n\n'
+            '💳 Ваш баланс: {balance}\n'
+            '⚠️ Не хватает: <b>{missing}</b>',
+        )
+    else:
+        template = texts.t(
+            'TARIFF_PURCHASE_INSUFFICIENT',
+            '❌ <b>Недостаточно средств</b>\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📅 Период: {period}\n'
+            '💰 Стоимость: {price}\n\n'
+            '💳 Ваш баланс: {balance}\n'
+            '⚠️ Не хватает: <b>{missing}</b>',
+        )
+    return template.format(
+        name=html.escape(tariff.name),
+        period=_period_label(texts, period),
+        price=format_price_kopeks(price),
+        balance=format_price_kopeks(balance),
+        missing=format_price_kopeks(price - balance),
+    )
+
+
+def _extend_success_text(texts, tariff: Tariff, devices, period: int, price: int, end_date) -> str:
+    """Продление выполнено. Под темой в тексте есть дата окончания, которой в ключе апстрима нет."""
+    template = fork_text(
+        texts,
+        'FORK_RENEW_SUCCESS',
+        texts.t(
+            'TARIFF_RENEW_SUCCESS',
+            '🎉 <b>Подписка успешно продлена!</b>\n\n'
+            '📦 Тариф: <b>{name}</b>\n'
+            '📊 Трафик: {traffic}\n'
+            '📱 Устройств: {devices}\n'
+            '📅 Добавлено: {period}\n'
+            '💰 Списано: {price}',
+        ),
+    )
+    # Лишние kwargs str.format игнорирует: один вызов обслуживает оба шаблона.
+    return template.format(
+        name=html.escape(tariff.name),
+        traffic=_traffic_label(texts, tariff.traffic_limit_gb),
+        devices=devices,
+        period=_period_label(texts, period),
+        price=format_price_kopeks(price),
+        date=format_local_datetime(end_date, '%d.%m.%Y') if settings.PREMIUM_THEME_ENABLED and end_date else '',
+    )
+
+
+def _extend_success_keyboard(texts, subscription) -> InlineKeyboardMarkup:
+    """«Моя подписка» и «Назад» под сообщением об успешном продлении."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=texts.t('MY_SUBSCRIPTION_BUTTON', '📱 Моя подписка'),
+                    callback_data=f'sm:{subscription.id}'
+                    if settings.is_multi_tariff_enabled() and subscription
+                    else 'menu_subscription',
+                )
+            ],
+            [InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')],
         ]
     )
 
@@ -2831,7 +3156,9 @@ async def show_tariff_extend(
         for t in tariffs:
             if t.is_daily:
                 continue
-            keyboard.append([InlineKeyboardButton(text=f'📦 {t.name}', callback_data=f'tariff_select:{t.id}')])
+            keyboard.append(
+                [InlineKeyboardButton(text=_tariff_name_button(texts, t), callback_data=f'tariff_select:{t.id}')]
+            )
         if not keyboard:
             await callback.answer(
                 texts.t('TARIFF_RENEW_NO_TARIFFS', 'Нет доступных тарифов для продления'), show_alert=True
@@ -2871,7 +3198,9 @@ async def show_tariff_extend(
 
         keyboard = []
         for t in active_tariffs:
-            keyboard.append([InlineKeyboardButton(text=f'📦 {t.name}', callback_data=f'tariff_select:{t.id}')])
+            keyboard.append(
+                [InlineKeyboardButton(text=_tariff_name_button(texts, t), callback_data=f'tariff_select:{t.id}')]
+            )
         keyboard.append([InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data='back_to_menu')])
 
         await callback.message.edit_text(
@@ -2886,8 +3215,6 @@ async def show_tariff_extend(
         )
         await callback.answer()
         return
-
-    traffic = format_traffic(tariff.traffic_limit_gb, language=texts.language)
 
     # Проверяем есть ли у пользователя скидки по периодам
     promo_group = db_user.get_primary_promo_group() if hasattr(db_user, 'get_primary_promo_group') else None
@@ -2908,19 +3235,7 @@ async def show_tariff_extend(
     actual_device_limit = subscription.device_limit or tariff.device_limit
 
     await callback.message.edit_text(
-        texts.t(
-            'TARIFF_RENEW_TITLE',
-            '🔄 <b>Продление подписки</b>{discount_hint}\n\n'
-            '📦 Тариф: <b>{name}</b>\n'
-            '📊 Трафик: {traffic}\n'
-            '📱 Устройств: {devices}\n\n'
-            'Выберите период продления:',
-        ).format(
-            discount_hint=discount_hint,
-            name=html.escape(tariff.name),
-            traffic=traffic,
-            devices=actual_device_limit,
-        ),
+        _extend_title_text(texts, tariff, actual_device_limit, discount_hint),
         reply_markup=get_tariff_extend_keyboard(
             tariff,
             db_user.language,
@@ -2998,36 +3313,10 @@ async def select_tariff_extend_period(
     # Проверяем баланс
     user_balance = db_user.balance_kopeks or 0
 
-    traffic = format_traffic(tariff.traffic_limit_gb, language=texts.language)
-
     if user_balance >= final_price:
-        discount_text = ''
-        if discount_percent > 0:
-            discount_text = texts.t(
-                'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
-            ).format(percent=discount_percent, amount=format_price_kopeks(total_discount))
-
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_RENEW_CONFIRM',
-                '✅ <b>Подтверждение продления</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📊 Трафик: {traffic}\n'
-                '📱 Устройств: {devices}\n'
-                '📅 Период: {period}\n'
-                '{discount}\n'
-                '💰 <b>К оплате: {total}</b>\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                'После оплаты: {after}',
-            ).format(
-                name=html.escape(tariff.name),
-                traffic=traffic,
-                devices=actual_device_limit,
-                period=format_period(period, language=texts.language),
-                discount=discount_text,
-                total=format_price_kopeks(final_price),
-                balance=format_price_kopeks(user_balance),
-                after=format_price_kopeks(user_balance - final_price),
+            _extend_confirm_text(
+                texts, tariff, actual_device_limit, period, discount_percent, total_discount, final_price, user_balance
             ),
             reply_markup=get_tariff_extend_confirm_keyboard(subscription.id, tariff_id, period, db_user.language),
             parse_mode='HTML',
@@ -3055,21 +3344,7 @@ async def select_tariff_extend_period(
         await user_cart_service.save_user_cart(db_user.id, cart_data)
 
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_PURCHASE_INSUFFICIENT',
-                '❌ <b>Недостаточно средств</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📅 Период: {period}\n'
-                '💰 Стоимость: {price}\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                '⚠️ Не хватает: <b>{missing}</b>',
-            ).format(
-                name=html.escape(tariff.name),
-                period=format_period(period, language=texts.language),
-                price=format_price_kopeks(final_price),
-                balance=format_price_kopeks(user_balance),
-                missing=format_price_kopeks(missing),
-            )
+            _tariff_insufficient_text(texts, tariff, period, final_price, user_balance, still=False)
             + texts.t(
                 'TARIFF_RENEW_CART_SAVED_HINT',
                 '\n\n🛒 <i>Корзина сохранена! После пополнения баланса подписка будет продлена автоматически.</i>',
@@ -3337,37 +3612,11 @@ async def confirm_tariff_extend(
 
         await state.clear()
 
-        traffic = format_traffic(tariff.traffic_limit_gb, language=texts.language)
-
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_RENEW_SUCCESS',
-                '🎉 <b>Подписка успешно продлена!</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📊 Трафик: {traffic}\n'
-                '📱 Устройств: {devices}\n'
-                '📅 Добавлено: {period}\n'
-                '💰 Списано: {price}',
-            ).format(
-                name=html.escape(tariff.name),
-                traffic=traffic,
-                devices=actual_device_limit,
-                period=format_period(period, language=texts.language),
-                price=format_price_kopeks(final_price),
+            _extend_success_text(
+                texts, tariff, actual_device_limit, period, final_price, getattr(subscription, 'end_date', None)
             ),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=texts.t('MY_SUBSCRIPTION_BUTTON', '📱 Моя подписка'),
-                            callback_data=f'sm:{subscription.id}'
-                            if settings.is_multi_tariff_enabled() and subscription
-                            else 'menu_subscription',
-                        )
-                    ],
-                    [InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')],
-                ]
-            ),
+            reply_markup=_extend_success_keyboard(texts, subscription),
             parse_mode='HTML',
         )
     except Exception as e:
@@ -3495,7 +3744,7 @@ def get_tariff_switch_periods_keyboard(
 
         if discount_percent > 0:
             price = _apply_promo_discount(price, group_pct, offer_pct)
-            price_text = f'{format_price_kopeks(price)} 🔥−{discount_percent}%'
+            price_text = _discounted_price_text(texts, price, discount_percent)
         else:
             price_text = format_price_kopeks(price)
 
@@ -3585,11 +3834,7 @@ async def show_tariff_switch_list(
             ),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=texts.t('BUY_TARIFF_BUTTON', '📦 Купить тариф'), callback_data='menu_buy'
-                        )
-                    ],
+                    [_buy_tariff_button(texts)],
                     [InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')],
                 ]
             ),
@@ -3938,23 +4183,8 @@ async def select_tariff_switch_period(
             parse_mode='HTML',
         )
     else:
-        missing = final_price - user_balance
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_PURCHASE_INSUFFICIENT',
-                '❌ <b>Недостаточно средств</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📅 Период: {period}\n'
-                '💰 Стоимость: {price}\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                '⚠️ Не хватает: <b>{missing}</b>',
-            ).format(
-                name=html.escape(tariff.name),
-                period=format_period(period, language=texts.language),
-                price=format_price_kopeks(final_price),
-                balance=format_price_kopeks(user_balance),
-                missing=format_price_kopeks(missing),
-            ),
+            _tariff_insufficient_text(texts, tariff, period, final_price, user_balance, still=False),
             reply_markup=get_tariff_switch_insufficient_balance_keyboard(tariff_id, period, db_user.language),
             parse_mode='HTML',
         )
@@ -4855,11 +5085,7 @@ async def show_instant_switch_list(
             ),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=texts.t('BUY_TARIFF_BUTTON', '📦 Купить тариф'), callback_data='menu_buy'
-                        )
-                    ],
+                    [_buy_tariff_button(texts)],
                     [InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')],
                 ]
             ),
@@ -6094,21 +6320,7 @@ async def return_to_saved_tariff_cart(
         elif cart_mode == 'extend':
             period = cart_data.get('period_days', 30)
             await callback.message.edit_text(
-                texts.t(
-                    'TARIFF_PURCHASE_STILL_INSUFFICIENT',
-                    '❌ <b>Все еще недостаточно средств</b>\n\n'
-                    '📦 Тариф: <b>{name}</b>\n'
-                    '📅 Период: {period}\n'
-                    '💰 Стоимость: {price}\n\n'
-                    '💳 Ваш баланс: {balance}\n'
-                    '⚠️ Не хватает: <b>{missing}</b>',
-                ).format(
-                    name=html.escape(tariff.name),
-                    period=format_period(period, language=texts.language),
-                    price=format_price_kopeks(total_price),
-                    balance=format_price_kopeks(user_balance),
-                    missing=format_price_kopeks(missing),
-                ),
+                _tariff_insufficient_text(texts, tariff, period, total_price, user_balance, still=True),
                 reply_markup=get_tariff_extend_insufficient_balance_keyboard(
                     tariff_id,
                     cart_data.get('subscription_id'),
@@ -6121,21 +6333,7 @@ async def return_to_saved_tariff_cart(
         else:  # tariff_purchase
             period = cart_data.get('period_days', 30)
             await callback.message.edit_text(
-                texts.t(
-                    'TARIFF_PURCHASE_STILL_INSUFFICIENT',
-                    '❌ <b>Все еще недостаточно средств</b>\n\n'
-                    '📦 Тариф: <b>{name}</b>\n'
-                    '📅 Период: {period}\n'
-                    '💰 Стоимость: {price}\n\n'
-                    '💳 Ваш баланс: {balance}\n'
-                    '⚠️ Не хватает: <b>{missing}</b>',
-                ).format(
-                    name=html.escape(tariff.name),
-                    period=format_period(period, language=texts.language),
-                    price=format_price_kopeks(total_price),
-                    balance=format_price_kopeks(user_balance),
-                    missing=format_price_kopeks(missing),
-                ),
+                _tariff_insufficient_text(texts, tariff, period, total_price, user_balance, still=True),
                 reply_markup=get_tariff_insufficient_balance_keyboard(
                     tariff_id, period, db_user.language, missing_kopeks=missing
                 ),
@@ -6185,36 +6383,19 @@ async def return_to_saved_tariff_cart(
     elif cart_mode == 'extend':
         period = cart_data.get('period_days', 30)
 
-        discount_text = ''
-        if discount_percent > 0:
-            discount_text = texts.t(
-                'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
-            ).format(percent=discount_percent, amount=format_price_kopeks(discount_amount))
-
         # subscription_id обязателен в callback продления (issue #3012), берём из корзины
         _extend_sub_id = cart_data.get('subscription_id')
 
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_RENEW_CONFIRM',
-                '✅ <b>Подтверждение продления</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📊 Трафик: {traffic}\n'
-                '📱 Устройств: {devices}\n'
-                '📅 Период: {period}\n'
-                '{discount}\n'
-                '💰 <b>К оплате: {total}</b>\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                'После оплаты: {after}',
-            ).format(
-                name=html.escape(tariff.name),
-                traffic=traffic,
-                devices=effective_device_limit,
-                period=format_period(period, language=texts.language),
-                discount=discount_text,
-                total=format_price_kopeks(total_price),
-                balance=format_price_kopeks(user_balance),
-                after=format_price_kopeks(user_balance - total_price),
+            _extend_confirm_text(
+                texts,
+                tariff,
+                effective_device_limit,
+                period,
+                discount_percent,
+                discount_amount,
+                total_price,
+                user_balance,
             ),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -6244,33 +6425,16 @@ async def return_to_saved_tariff_cart(
         checkout_token = _saved_tariff_checkout_external_id(db_user.id, checkout_identity).rsplit(':', 1)[-1][:24]
         confirm_keyboard.inline_keyboard[0][0].callback_data += f':{checkout_token}'
 
-        discount_text = ''
-        if discount_percent > 0:
-            discount_text = texts.t(
-                'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
-            ).format(percent=discount_percent, amount=format_price_kopeks(discount_amount))
-
         await callback.message.edit_text(
-            texts.t(
-                'TARIFF_PURCHASE_CONFIRM',
-                '✅ <b>Подтверждение покупки</b>\n\n'
-                '📦 Тариф: <b>{name}</b>\n'
-                '📊 Трафик: {traffic}\n'
-                '📱 Устройств: {devices}\n'
-                '📅 Период: {period}\n'
-                '{discount}\n'
-                '💰 <b>Итого: {total}</b>\n\n'
-                '💳 Ваш баланс: {balance}\n'
-                'После оплаты: {after}',
-            ).format(
-                name=html.escape(tariff.name),
-                traffic=traffic,
-                devices=effective_device_limit,
-                period=format_period(period, language=texts.language),
-                discount=discount_text,
-                total=format_price_kopeks(total_price),
-                balance=format_price_kopeks(user_balance),
-                after=format_price_kopeks(user_balance - total_price),
+            _purchase_confirm_text(
+                texts,
+                tariff,
+                effective_device_limit,
+                period,
+                discount_percent,
+                discount_amount,
+                total_price,
+                user_balance,
             ),
             reply_markup=confirm_keyboard,
             parse_mode='HTML',

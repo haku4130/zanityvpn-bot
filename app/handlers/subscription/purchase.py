@@ -39,6 +39,7 @@ from app.keyboards.inline import (
     get_trial_keyboard,
     get_updated_subscription_settings_keyboard,
 )
+from app.localization.fork_text import fork_text
 from app.localization.texts import Texts, get_texts
 from app.services.admin_notification_service import AdminNotificationService
 from app.services.pricing_engine import pricing_engine
@@ -218,7 +219,7 @@ async def show_subscription_info(callback: types.CallbackQuery, db_user: User, d
 
     if not subscription:
         await callback.message.edit_text(
-            texts.SUBSCRIPTION_NONE,
+            texts.FORK_SUB_NONE_SCREEN if settings.PREMIUM_THEME_ENABLED else texts.SUBSCRIPTION_NONE,
             reply_markup=get_subscription_keyboard(db_user.language, has_subscription=False, gift_enabled=gift_enabled),
         )
         await callback.answer()
@@ -836,6 +837,27 @@ def _get_trial_payment_keyboard(language: str, can_pay_from_balance: bool = Fals
     return types.InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
+def _maybe_fork_trial_ready(
+    texts, subscription, text: str, keyboard: InlineKeyboardMarkup, payment_note: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран «пробный готов» форка вместо текста апстрима (в text апстрима payment_note уже есть).
+
+    Ошибка сборки экрана форка не должна оставлять пользователя без ссылки — тогда
+    возвращаются текст и клавиатура апстрима как есть.
+    """
+    if not settings.PREMIUM_THEME_ENABLED or len(keyboard.inline_keyboard) < 2:
+        return text, keyboard
+    try:
+        from app.utils.fork_onboarding import build_trial_ready_screen
+
+        end_date_text = format_local_datetime(subscription.end_date, '%d.%m.%Y')
+        fork_text, fork_keyboard = build_trial_ready_screen(texts, end_date_text, keyboard)
+    except Exception:
+        logger.error('Не удалось собрать экран пробного форка, показываем экран апстрима', exc_info=True)
+        return text, keyboard
+    return fork_text + payment_note, fork_keyboard
+
+
 async def activate_trial(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
     from app.services.trial_activation_service import get_trial_activation_charge_amount
 
@@ -1344,6 +1366,10 @@ async def activate_trial(callback: types.CallbackQuery, db_user: User, db: Async
                     ]
                 )
 
+            trial_success_text, connect_keyboard = _maybe_fork_trial_ready(
+                texts, subscription, trial_success_text, connect_keyboard, payment_note
+            )
+
             await callback.message.edit_text(
                 trial_success_text,
                 reply_markup=add_subscription_mirror_selector(connect_keyboard, subscription, db_user.language),
@@ -1534,16 +1560,13 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
     # Получаем данные корзины из Redis
     cart_data = await user_cart_service.get_user_cart(db_user.id)
 
+    texts = get_texts(db_user.language)
+
     if not cart_data:
         await callback.answer(
-            get_texts(getattr(db_user, 'language', None)).t(
-                'SUBSCRIPTION_UI_CART_NOT_FOUND', '❌ Сохраненная корзина не найдена'
-            ),
-            show_alert=True,
+            fork_text(texts, 'FORK_CART_NOT_FOUND', '❌ Сохраненная корзина не найдена'), show_alert=True
         )
         return
-
-    texts = get_texts(db_user.language)
 
     # Проверяем режим корзины - если это тарифная корзина, перенаправляем на соответствующий обработчик
     cart_mode = cart_data.get('cart_mode')
@@ -1742,6 +1765,39 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
     await callback.answer(texts.t('SUBSCRIPTION_UI_CART_RESTORED', '✅ Корзина восстановлена!'))
 
 
+async def _show_extend_choose_tariff(callback: types.CallbackQuery, texts) -> None:
+    """Продлевать нечего (нет подписки или пробный период без тарифа): предлагаем выбрать тариф."""
+    await callback.message.edit_text(
+        fork_text(
+            texts,
+            'FORK_EXTEND_CHOOSE_TARIFF',
+            texts.t(
+                'SUBSCRIPTION_UI_TRIAL_ENDING',
+                '🎯 <b>Пробный период заканчивается</b>\n\nЧтобы продолжить пользоваться VPN, выберите подходящий тариф.',
+            ),
+        ),
+        reply_markup=types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    types.InlineKeyboardButton(
+                        text=fork_text(texts, 'FORK_BUTTON_BUY_SUBSCRIPTION', texts.MENU_BUY_SUBSCRIPTION),
+                        callback_data='menu_buy',
+                        style='success' if settings.PREMIUM_THEME_ENABLED else None,
+                    )
+                ],
+                [
+                    types.InlineKeyboardButton(
+                        text=fork_text(texts, 'FORK_BUTTON_CLOSE', texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть')),
+                        callback_data='webhook:close',
+                    )
+                ],
+            ]
+        ),
+        parse_mode='HTML',
+    )
+    await callback.answer()
+
+
 async def handle_extend_subscription(
     callback: types.CallbackQuery,
     db_user: User,
@@ -1763,25 +1819,7 @@ async def handle_extend_subscription(
         subscription = db_user.subscription
 
     if not subscription:
-        await callback.message.edit_text(
-            texts.t(
-                'SUBSCRIPTION_UI_TRIAL_ENDING',
-                '🎯 <b>Пробный период заканчивается</b>\n\nЧтобы продолжить пользоваться VPN, выберите подходящий тариф.',
-            ),
-            reply_markup=types.InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [types.InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy')],
-                    [
-                        types.InlineKeyboardButton(
-                            text=texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть'),
-                            callback_data='webhook:close',
-                        )
-                    ],
-                ]
-            ),
-            parse_mode='HTML',
-        )
-        await callback.answer()
+        await _show_extend_choose_tariff(callback, texts)
         return
 
     # Триальная подписка с тарифом — направляем на покупку этого тарифа
@@ -1792,25 +1830,7 @@ async def handle_extend_subscription(
             await show_tariff_extend(callback, db_user, db)
             return
         # Триал без тарифа — предлагаем выбрать
-        await callback.message.edit_text(
-            texts.t(
-                'SUBSCRIPTION_UI_TRIAL_ENDING',
-                '🎯 <b>Пробный период заканчивается</b>\n\nЧтобы продолжить пользоваться VPN, выберите подходящий тариф.',
-            ),
-            reply_markup=types.InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [types.InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy')],
-                    [
-                        types.InlineKeyboardButton(
-                            text=texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть'),
-                            callback_data='webhook:close',
-                        )
-                    ],
-                ]
-            ),
-            parse_mode='HTML',
-        )
-        await callback.answer()
+        await _show_extend_choose_tariff(callback, texts)
         return
 
     # Подписка с тарифом — всегда используем тарифный flow,
@@ -1835,16 +1855,25 @@ async def handle_extend_subscription(
     if settings.is_tariffs_mode():
         # У подписки нет тарифа, но режим тарифов включён - предлагаем выбрать тариф
         await callback.message.edit_text(
-            texts.t(
-                'SUBSCRIPTION_UI_LEGACY_RENEW_PLAN',
-                '📦 <b>Выберите тариф для продления</b>\n\nВаша текущая подписка была создана до введения тарифов.\nДля продления необходимо выбрать один из доступных тарифов.\n\n⚠️ Ваша текущая подписка продолжит действовать до окончания срока.',
+            fork_text(
+                texts,
+                'FORK_EXTEND_LEGACY',
+                texts.t(
+                    'SUBSCRIPTION_UI_LEGACY_RENEW_PLAN',
+                    '📦 <b>Выберите тариф для продления</b>\n\nВаша текущая подписка была создана до введения тарифов.\nДля продления необходимо выбрать один из доступных тарифов.\n\n⚠️ Ваша текущая подписка продолжит действовать до окончания срока.',
+                ),
             ),
             reply_markup=types.InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
                         types.InlineKeyboardButton(
-                            text=texts.t('MOVE_TO_TARIFF_BUTTON', '📦 Перейти на тариф'),
+                            text=fork_text(
+                                texts,
+                                'FORK_BUTTON_CHOOSE_TARIFF',
+                                texts.t('MOVE_TO_TARIFF_BUTTON', '📦 Перейти на тариф'),
+                            ),
                             callback_data='tariff_switch',
+                            style='success' if settings.PREMIUM_THEME_ENABLED else None,
                         )
                     ],
                     [types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')],
@@ -3242,6 +3271,20 @@ async def handle_subscription_settings(callback: types.CallbackQuery, db_user: U
         devices_used = await get_current_devices_count(db_user)
     else:
         devices_used = 0
+
+    if settings.PREMIUM_THEME_ENABLED:
+        await callback.message.edit_text(
+            _build_fork_settings_text(texts, subscription, show_devices=show_devices, devices_used=devices_used),
+            reply_markup=get_updated_subscription_settings_keyboard(
+                db_user.language,
+                await _should_show_countries_management(db_user),
+                tariff=tariff,
+                subscription=subscription,
+            ),
+            parse_mode='HTML',
+        )
+        await callback.answer()
+        return
 
     settings_template = texts.t(
         'SUBSCRIPTION_SETTINGS_OVERVIEW',

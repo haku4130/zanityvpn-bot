@@ -18,17 +18,22 @@ from app.keyboards.inline import (
     get_pagination_keyboard,
     get_payment_methods_keyboard,
 )
+from app.localization.fork_text import fork_text
 from app.localization.loader import DEFAULT_LANGUAGE
 from app.localization.texts import get_texts
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
+from app.utils.formatting import shorten_text
+from app.utils.payment_utils import topup_restriction_keyboard, topup_restriction_text
 from app.utils.timezone import format_local_datetime
-from app.utils.topup_retry import MAX_MANUAL_TOPUP_RUBLES, MIN_MANUAL_TOPUP_RUBLES, format_topup_amount_retry
+from app.utils.topup_retry import format_topup_amount_retry
 
 
 logger = structlog.get_logger(__name__)
 
 TRANSACTIONS_PER_PAGE = 10
+# Описание операции в истории: 10 строк делят подпись к логотипу (1024 знака) с заголовком.
+_HISTORY_DESCRIPTION_LIMIT = 50
 
 CREDIT_TRANSACTION_TYPES: frozenset[str] = frozenset(
     {
@@ -294,6 +299,43 @@ async def show_balance_menu(callback: types.CallbackQuery, db_user: User, db: As
     await callback.answer()
 
 
+def _history_text(texts, transactions) -> str:
+    """Страница истории операций.
+
+    Под темой: заголовок и по строке на операцию «значок сумма · описание · дата» (описание укорочено, без времени);
+    значок — обычный эмодзи по виду операции, как у апстрима: анимированных на сообщение не больше пяти,
+    а строк в списке десять. Без темы — три строки на операцию, как у апстрима.
+    """
+    if settings.PREMIUM_THEME_ENABLED:
+        lines = [texts.FORK_HISTORY_TITLE, '']
+        for transaction in transactions:
+            is_credit = transaction.type in CREDIT_TRANSACTION_TYPES
+            icon = '💰' if is_credit else '💸'
+            sign, amount = ('+', transaction.amount_kopeks) if is_credit else ('−', abs(transaction.amount_kopeks))
+            parts = [f'{icon} <b>{sign}{texts.format_price(amount)}</b>']
+            description = shorten_text(transaction.description or '', _HISTORY_DESCRIPTION_LIMIT)
+            if description:
+                parts.append(html.escape(description))
+            parts.append(format_local_datetime(transaction.created_at, '%d.%m.%Y'))
+            lines.append(' · '.join(parts))
+        return '\n'.join(lines)
+
+    text = texts.t('PAYMENT_UI_HISTORY_TITLE', '📊 <b>История операций</b>\n\n')
+    for transaction in transactions:
+        is_credit = transaction.type in CREDIT_TRANSACTION_TYPES
+        emoji = '💰' if is_credit else '💸'
+        amount_text = (
+            f'+{texts.format_price(transaction.amount_kopeks)}'
+            if is_credit
+            else f'-{texts.format_price(abs(transaction.amount_kopeks))}'
+        )
+
+        text += f'{emoji} {amount_text}\n'
+        text += f'📝 {html.escape(transaction.description or "")}\n'
+        text += f'📅 {format_local_datetime(transaction.created_at, "%d.%m.%Y %H:%M")}\n\n'
+    return text
+
+
 @error_handler
 async def show_balance_history(callback: types.CallbackQuery, db_user: User, db: AsyncSession, page: int = 1):
     texts = get_texts(db_user.language)
@@ -329,26 +371,13 @@ async def show_balance_history(callback: types.CallbackQuery, db_user: User, db:
 
     if not unique_transactions:
         await callback.message.edit_text(
-            texts.t('PAYMENT_UI_HISTORY_EMPTY', '📊 История операций пуста'),
+            fork_text(texts, 'FORK_HISTORY_EMPTY', texts.t('PAYMENT_UI_HISTORY_EMPTY', '📊 История операций пуста')),
             reply_markup=get_back_keyboard(db_user.language),
         )
         await callback.answer()
         return
 
-    text = texts.t('PAYMENT_UI_HISTORY_TITLE', '📊 <b>История операций</b>\n\n')
-
-    for transaction in unique_transactions:
-        is_credit = transaction.type in CREDIT_TRANSACTION_TYPES
-        emoji = '💰' if is_credit else '💸'
-        amount_text = (
-            f'+{texts.format_price(transaction.amount_kopeks)}'
-            if is_credit
-            else f'-{texts.format_price(abs(transaction.amount_kopeks))}'
-        )
-
-        text += f'{emoji} {amount_text}\n'
-        text += f'📝 {html.escape(transaction.description or "")}\n'
-        text += f'📅 {format_local_datetime(transaction.created_at, "%d.%m.%Y %H:%M")}\n\n'
+    text = _history_text(texts, unique_transactions)
 
     keyboard = []
     total_pages = (total_unique + TRANSACTIONS_PER_PAGE - 1) // TRANSACTIONS_PER_PAGE
@@ -371,6 +400,22 @@ async def handle_balance_history_pagination(callback: types.CallbackQuery, db_us
     await show_balance_history(callback, db_user, db, page)
 
 
+def _with_primary_payment_method(keyboard: types.InlineKeyboardMarkup) -> types.InlineKeyboardMarkup:
+    """Главное действие экрана способов оплаты — первый платёжный способ: он единственная зелёная кнопка.
+
+    Таблица цветов кнопке ``topup_*`` цвета не даёт (способов много, провайдер у каждого свой), поэтому
+    зелёной её делает экран. «Через поддержку» — запасной вариант, он остаётся без цвета.
+    """
+    rows = [list(row) for row in keyboard.inline_keyboard]
+    for row in rows:
+        for index, button in enumerate(row):
+            data = button.callback_data or ''
+            if data.startswith('topup_') and data != 'topup_support' and button.style is None:
+                row[index] = button.model_copy(update={'style': 'success'})
+                return types.InlineKeyboardMarkup(inline_keyboard=rows)
+    return keyboard
+
+
 @error_handler
 async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db: AsyncSession, state: FSMContext):
     from app.config import settings
@@ -380,28 +425,13 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
 
     # Проверка ограничения на пополнение
     if getattr(db_user, 'restriction_topup', False):
-        reason = html.escape(
-            getattr(db_user, 'restriction_reason', None)
-            or texts.t('USER_RESTRICTION_DEFAULT_REASON', 'Действие ограничено администратором')
-        )
-        support_url = settings.get_support_contact_url()
-        keyboard = []
-        if support_url:
-            keyboard.append(
-                [
-                    types.InlineKeyboardButton(
-                        text=texts.t('USER_RESTRICTION_APPEAL_BUTTON', '🆘 Обжаловать'), url=support_url
-                    )
-                ]
-            )
-        keyboard.append([types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_balance')])
-
         await callback.message.edit_text(
-            texts.t(
-                'USER_RESTRICTION_TOPUP_BLOCKED',
+            topup_restriction_text(
+                texts,
+                db_user,
                 '🚫 <b>Пополнение ограничено</b>\n\n{reason}\n\nЕсли вы считаете это ошибкой, вы можете обжаловать решение.',
-            ).format(reason=reason),
-            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=keyboard),
+            ),
+            reply_markup=topup_restriction_keyboard(texts),
         )
         await callback.answer()
         return
@@ -424,6 +454,8 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
     full_text = payment_text
 
     keyboard = get_payment_methods_keyboard(amount_kopeks, db_user.language)
+    if settings.PREMIUM_THEME_ENABLED:
+        keyboard = _with_primary_payment_method(keyboard)
 
     # Если сообщение недоступно, отправляем новое
     if isinstance(callback.message, InaccessibleMessage):
@@ -534,6 +566,20 @@ async def handle_successful_topup_with_cart(user_id: int, amount_kopeks: int, bo
         logger.error('Ошибка обработки успешного пополнения с корзиной', error=e)
 
 
+def _support_topup_text(texts, db_user: User) -> str:
+    """Пополнение через поддержку: куда писать и что указать."""
+    user_id_display = db_user.telegram_id or db_user.email or f'#{db_user.id}'
+    if settings.PREMIUM_THEME_ENABLED:
+        return texts.FORK_SUPPORT_TOPUP.replace('{contact}', settings.get_support_contact_display_html()).replace(
+            '{user_id}', html.escape(str(user_id_display))
+        )
+    support_text = texts.t(
+        'PAYMENT_UI_SUPPORT_TOPUP_INSTRUCTIONS',
+        '\n🛠️ <b>Пополнение через поддержку</b>\n\nДля пополнения баланса обратитесь в техподдержку:\n{value1}\n\nУкажите:\n• ID: {value2}\n• Сумму пополнения\n• Способ оплаты\n\n⏰ Время обработки: 1-24 часа\n\n<b>Доступные способы:</b>\n• Криптовалюта\n• Переводы между банками\n• Другие платежные системы\n',
+    ).format(value1=settings.get_support_contact_display_html(), value2=user_id_display)
+    return support_text
+
+
 @error_handler
 async def request_support_topup(callback: types.CallbackQuery, db_user: User):
     texts = get_texts(db_user.language)
@@ -548,26 +594,50 @@ async def request_support_topup(callback: types.CallbackQuery, db_user: User):
         )
         return
 
-    user_id_display = db_user.telegram_id or db_user.email or f'#{db_user.id}'
-    support_text = texts.t(
-        'PAYMENT_UI_SUPPORT_TOPUP_INSTRUCTIONS',
-        '\n🛠️ <b>Пополнение через поддержку</b>\n\nДля пополнения баланса обратитесь в техподдержку:\n{value1}\n\nУкажите:\n• ID: {value2}\n• Сумму пополнения\n• Способ оплаты\n\n⏰ Время обработки: 1-24 часа\n\n<b>Доступные способы:</b>\n• Криптовалюта\n• Переводы между банками\n• Другие платежные системы\n',
-    ).format(value1=settings.get_support_contact_display_html(), value2=user_id_display)
+    support_text = _support_topup_text(texts, db_user)
 
+    write_button = types.InlineKeyboardButton(
+        text=fork_text(texts, 'FORK_BUTTON_WRITE_SUPPORT', texts.t('CONTACT_SUPPORT', '💬 Написать в поддержку')),
+        url=settings.get_support_contact_url() or 'https://t.me/',
+    )
+    if settings.PREMIUM_THEME_ENABLED:
+        # URL-кнопке цвет по таблице не достаётся; главное действие экрана — написать в поддержку.
+        write_button = write_button.model_copy(update={'style': 'success'})
     keyboard = types.InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                types.InlineKeyboardButton(
-                    text=texts.t('CONTACT_SUPPORT', '💬 Написать в поддержку'),
-                    url=settings.get_support_contact_url() or 'https://t.me/',
-                )
-            ],
+            [write_button],
             [types.InlineKeyboardButton(text=texts.BACK, callback_data='balance_topup')],
         ]
     )
 
     await callback.message.edit_text(support_text, reply_markup=keyboard, parse_mode='HTML')
     await callback.answer()
+
+
+def _amount_limit_text(texts, key: str, placeholder: str, value, upstream: str) -> str:
+    """Предел суммы пополнения: под темой — тот же короткий шаблон, что и у RollyPay, иначе строка апстрима."""
+    if settings.PREMIUM_THEME_ENABLED:
+        return texts.get(key).format(**{placeholder: value})
+    return upstream
+
+
+_MANUAL_TOPUP_MIN_KOPEKS = 100  # 1 ₽
+_MANUAL_TOPUP_MAX_KOPEKS = 5_000_000  # 50 000 ₽
+
+
+def _format_rubles(kopeks: int) -> str:
+    return f'{kopeks // 100:,}'.replace(',', ' ')
+
+
+def _get_manual_topup_limits_kopeks(payment_method: str) -> tuple[int, int]:
+    """Границы суммы, набранной вручную, в копейках.
+
+    У RollyPay свои лимиты — те же, что в подсказке «Минимум/Максимум» при выборе способа;
+    общие 1 ₽…50 000 ₽ отклоняли допустимые для него суммы (например, 70 000 ₽).
+    """
+    if payment_method == 'rollypay':
+        return settings.ROLLYPAY_MIN_AMOUNT_KOPEKS, settings.ROLLYPAY_MAX_AMOUNT_KOPEKS
+    return _MANUAL_TOPUP_MIN_KOPEKS, _MANUAL_TOPUP_MAX_KOPEKS
 
 
 @error_handler
@@ -596,27 +666,37 @@ async def process_topup_amount(message: types.Message, db_user: User, state: FSM
             await message.answer(texts.INVALID_AMOUNT, reply_markup=get_back_keyboard(db_user.language))
             return
 
-        if amount_rubles < MIN_MANUAL_TOPUP_RUBLES:
+        data = await state.get_data()
+        payment_method = data.get('payment_method', 'stars')
+        min_kopeks, max_kopeks = _get_manual_topup_limits_kopeks(payment_method)
+
+        if amount_rubles * 100 < min_kopeks:
             await message.answer(
-                format_topup_amount_retry(
-                    db_user.language, MIN_MANUAL_TOPUP_RUBLES * 100, MAX_MANUAL_TOPUP_RUBLES * 100, too_low=True
+                _amount_limit_text(
+                    texts,
+                    'PAYMENT_AMOUNT_TOO_LOW',
+                    'min_amount',
+                    _format_rubles(min_kopeks),
+                    f'Минимальная сумма пополнения: {min_kopeks // 100:,} ₽',
                 ),
                 reply_markup=get_back_keyboard(db_user.language, callback_data='balance_topup'),
             )
             return
 
-        if amount_rubles > MAX_MANUAL_TOPUP_RUBLES:
+        if amount_rubles * 100 > max_kopeks:
             await message.answer(
-                format_topup_amount_retry(
-                    db_user.language, MIN_MANUAL_TOPUP_RUBLES * 100, MAX_MANUAL_TOPUP_RUBLES * 100, too_low=False
+                _amount_limit_text(
+                    texts,
+                    'PAYMENT_AMOUNT_TOO_HIGH',
+                    'max_amount',
+                    _format_rubles(max_kopeks),
+                    f'Максимальная сумма пополнения: {max_kopeks // 100:,} ₽',
                 ),
                 reply_markup=get_back_keyboard(db_user.language, callback_data='balance_topup'),
             )
             return
 
         amount_kopeks = int(amount_rubles * 100)
-        data = await state.get_data()
-        payment_method = data.get('payment_method', 'stars')
 
         if payment_method in ['yookassa', 'yookassa_sbp']:
             if amount_kopeks < settings.YOOKASSA_MIN_AMOUNT_KOPEKS:

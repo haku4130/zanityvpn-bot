@@ -22,6 +22,7 @@ from app.database.crud.user_device_alias import (
 from app.database.models import Subscription, TransactionType, User
 from app.keyboards.inline import (
     add_subscription_mirror_selector,
+    fork_device_purchase_available,
     get_app_selection_keyboard,
     get_back_keyboard,
     get_change_devices_keyboard,
@@ -32,6 +33,7 @@ from app.keyboards.inline import (
     get_insufficient_balance_keyboard,
     get_specific_app_keyboard,
 )
+from app.localization.fork_text import fork_period, fork_text
 from app.localization.texts import get_texts
 from app.services.pricing_engine import PricingEngine
 from app.services.remnawave_service import RemnaWaveService
@@ -56,6 +58,39 @@ from .common import (
     render_guide_blocks,
 )
 from .countries import _get_available_countries
+
+
+def _build_fork_devices_text(texts, total: int, page: int, pages: int) -> str:
+    """Список устройств под темой: заголовок, строка с числом подключённых, одна подсказка про кнопки.
+
+    Имена устройств в тексте не повторяются — они на кнопках. Страница — только если страниц больше одной.
+    """
+    count = texts.FORK_DEVICES_LIST_COUNT.format(total=total)
+    if pages > 1:
+        count += texts.FORK_DEVICES_LIST_PAGE.format(page=page, pages=pages)
+    return f'{texts.FORK_DEVICES_LIST_TITLE}\n\n{count}\n\n{texts.FORK_DEVICES_LIST_HINT}'
+
+
+async def _fork_add_device_available(db: AsyncSession, subscription) -> bool:
+    """«Добавить устройство» на списке устройств (тема форка) — те же условия, что было на экране подписки.
+
+    Цена устройства у тарифа (или выбор устройств без тарифа); не для пробной и не для закончившейся подписки.
+    """
+    if not settings.PREMIUM_THEME_ENABLED or subscription is None or getattr(subscription, 'is_trial', False):
+        return False
+    if (getattr(subscription, 'actual_status', None) or '') in ('expired', 'disabled'):
+        return False
+    tariff = None
+    if getattr(subscription, 'tariff_id', None):
+        from app.database.crud.tariff import get_tariff_by_id
+
+        tariff = await get_tariff_by_id(db, subscription.tariff_id)
+    return fork_device_purchase_available(tariff)
+
+
+def _build_fork_devices_confirm_text(texts, current: int, new: int, cost: str) -> str:
+    """Подтверждение смены лимита под темой: было → станет и стоимость; предупреждение дописывает вызывающий."""
+    return texts.FORK_DEVICES_CONFIRM.format(current=current, new=new, cost=cost)
 
 
 async def _resolve_subscription(callback, db_user, db, state=None):
@@ -413,27 +448,37 @@ async def confirm_change_devices(
         )
         price, charged_days = calculate_prorated_price(discounted_per_month, subscription.end_date)
         total_discount = int(discount_per_month * charged_days / 30)
-        period_label = (
-            texts.t('SUBSCRIPTION_UI_DAYS_SHORT', '{days} дн.').format(days=charged_days)
-            if charged_days > 1
-            else texts.t('SUBSCRIPTION_UI_ONE_DAY', '1 день')
-        )
+        if settings.PREMIUM_THEME_ENABLED:
+            period_label = fork_period(texts, charged_days)
+        else:
+            period_label = (
+                texts.t('SUBSCRIPTION_UI_DAYS_SHORT', '{days} дн.').format(days=charged_days)
+                if charged_days > 1
+                else texts.t('SUBSCRIPTION_UI_ONE_DAY', '1 день')
+            )
 
         if price > 0 and db_user.balance_kopeks < price:
             missing_kopeks = price - db_user.balance_kopeks
-            required_text = texts.t('SUBSCRIPTION_UI_PRICE_FOR_PERIOD', '{price} (за {period})').format(
-                price=texts.format_price(price), period=period_label
-            )
-            message_text = texts.t(
-                'ADDON_INSUFFICIENT_FUNDS_MESSAGE',
-                (
-                    '⚠️ <b>Недостаточно средств</b>\n\n'
-                    'Стоимость услуги: {required}\n'
-                    'На балансе: {balance}\n'
-                    'Не хватает: {missing}\n\n'
-                    'Выберите способ пополнения. Сумма подставится автоматически.'
-                ),
-            ).format(
+            if settings.PREMIUM_THEME_ENABLED:
+                required_text = texts.FORK_DEVICES_COST_FOR.format(
+                    amount=texts.format_price(price), period=period_label
+                )
+                insufficient_template = texts.FORK_DEVICES_INSUFFICIENT
+            else:
+                required_text = texts.t('SUBSCRIPTION_UI_PRICE_FOR_PERIOD', '{price} (за {period})').format(
+                    price=texts.format_price(price), period=period_label
+                )
+                insufficient_template = texts.t(
+                    'ADDON_INSUFFICIENT_FUNDS_MESSAGE',
+                    (
+                        '⚠️ <b>Недостаточно средств</b>\n\n'
+                        'Стоимость услуги: {required}\n'
+                        'На балансе: {balance}\n'
+                        'Не хватает: {missing}\n\n'
+                        'Выберите способ пополнения. Сумма подставится автоматически.'
+                    ),
+                )
+            message_text = insufficient_template.format(
                 required=required_text,
                 balance=texts.format_price(db_user.balance_kopeks),
                 missing=texts.format_price(missing_kopeks),
@@ -526,22 +571,25 @@ async def confirm_change_devices(
         except Exception as e:
             logger.error('Ошибка проверки устройств', error=e)
 
-    confirm_text = texts.t(
-        'DEVICE_CHANGE_CONFIRMATION',
-        (
-            '📱 <b>Подтверждение изменения</b>\n\n'
-            'Текущее количество: {current} устройств\n'
-            'Новое количество: {new} устройств\n\n'
-            'Действие: {action}\n'
-            '💰 {cost}\n\n'
-            'Подтвердить изменение?'
-        ),
-    ).format(
-        current=current_devices,
-        new=new_devices_count,
-        action=action_text,
-        cost=cost_text,
-    )
+    if settings.PREMIUM_THEME_ENABLED:
+        confirm_text = _build_fork_devices_confirm_text(texts, current_devices, new_devices_count, cost_text)
+    else:
+        confirm_text = texts.t(
+            'DEVICE_CHANGE_CONFIRMATION',
+            (
+                '📱 <b>Подтверждение изменения</b>\n\n'
+                'Текущее количество: {current} устройств\n'
+                'Новое количество: {new} устройств\n\n'
+                'Действие: {action}\n'
+                '💰 {cost}\n\n'
+                'Подтвердить изменение?'
+            ),
+        ).format(
+            current=current_devices,
+            new=new_devices_count,
+            action=action_text,
+            cost=cost_text,
+        )
 
     if devices_warning:
         confirm_text += devices_warning
@@ -746,9 +794,13 @@ async def execute_change_devices(
                             '⚠️ У подписки теперь безлимит устройств. Баланс возвращён.',
                         )
                         if subscription.device_limit == 0
-                        else texts.t(
-                            'SUBSCRIPTION_UI_DEVICE_LIMIT_REFUNDED',
-                            '⚠️ Лимит устройств ({limit}) превышен. Баланс возвращён.',
+                        else fork_text(
+                            texts,
+                            'FORK_DEVICES_LIMIT_REFUNDED',
+                            texts.t(
+                                'SUBSCRIPTION_UI_DEVICE_LIMIT_REFUNDED',
+                                '⚠️ Лимит устройств ({limit}) превышен. Баланс возвращён.',
+                            ),
                         ).format(limit=max_devices)
                     ),
                     show_alert=True,
@@ -774,7 +826,13 @@ async def execute_change_devices(
                 )
                 await db.commit()
                 await callback.answer(
-                    texts.t('SUBSCRIPTION_UI_CHANGE_APPLIED_REFUND', '⚠️ Изменение уже применено. Баланс возвращён.'),
+                    fork_text(
+                        texts,
+                        'FORK_DEVICES_ALREADY_APPLIED',
+                        texts.t(
+                            'SUBSCRIPTION_UI_CHANGE_APPLIED_REFUND', '⚠️ Изменение уже применено. Баланс возвращён.'
+                        ),
+                    ),
                     show_alert=True,
                 )
                 return
@@ -936,14 +994,25 @@ async def handle_device_management(
                 devices_list = devices_info.get('devices', [])
 
                 if total_devices == 0:
-                    await callback.message.edit_text(
-                        texts.t('DEVICE_NONE_CONNECTED', 'ℹ️ У вас нет подключенных устройств'),
-                        reply_markup=get_back_keyboard(db_user.language),
-                    )
+                    if settings.PREMIUM_THEME_ENABLED:
+                        none_text = texts.FORK_DEVICES_NONE
+                        # Список открывают с экрана подписки («📱 Устройства») — туда и «Назад».
+                        none_keyboard = get_back_keyboard(db_user.language, 'menu_subscription')
+                    else:
+                        none_text = texts.t('DEVICE_NONE_CONNECTED', 'ℹ️ У вас нет подключенных устройств')
+                        none_keyboard = get_back_keyboard(db_user.language)
+                    await callback.message.edit_text(none_text, reply_markup=none_keyboard)
                     await callback.answer()
                     return
 
-                await show_devices_page(callback, db_user, devices_list, page=1, sub_id=sub_id)
+                await show_devices_page(
+                    callback,
+                    db_user,
+                    devices_list,
+                    page=1,
+                    sub_id=sub_id,
+                    add_device=await _fork_add_device_available(db, subscription),
+                )
             else:
                 await callback.answer(
                     texts.t(
@@ -985,8 +1054,14 @@ async def _enrich_devices_with_aliases(devices_list: list[dict], user_id: int) -
 
 
 async def show_devices_page(
-    callback: types.CallbackQuery, db_user: User, devices_list: list[dict], page: int = 1, sub_id: int | None = None
+    callback: types.CallbackQuery,
+    db_user: User,
+    devices_list: list[dict],
+    page: int = 1,
+    sub_id: int | None = None,
+    add_device: bool = False,
 ):
+    """add_device — кнопка «Добавить устройство» (только тема форка, см. _fork_add_device_available)."""
     texts = get_texts(db_user.language)
     devices_per_page = 5
 
@@ -996,6 +1071,21 @@ async def show_devices_page(
     devices_list = await _enrich_devices_with_aliases(devices_list, db_user.id)
 
     pagination = paginate_list(devices_list, page=page, per_page=devices_per_page)
+
+    if settings.PREMIUM_THEME_ENABLED:
+        devices_text = _build_fork_devices_text(texts, len(devices_list), pagination.page, pagination.total_pages)
+        await callback.message.edit_text(
+            devices_text,
+            reply_markup=get_devices_management_keyboard(
+                pagination.items,
+                pagination,
+                db_user.language,
+                # Список открывают с экрана подписки («📱 Устройства») — туда и «Назад»; мультитариф — как был.
+                back_callback=f'sm:{sub_id}' if settings.is_multi_tariff_enabled() and sub_id else 'menu_subscription',
+                add_device=add_device,
+            ),
+        )
+        return
 
     devices_text = texts.t(
         'DEVICE_MANAGEMENT_OVERVIEW',
@@ -1067,7 +1157,14 @@ async def handle_devices_page(callback: types.CallbackQuery, db_user: User, db: 
 
             if isinstance(devices_info, dict):
                 devices_list = devices_info.get('devices', [])
-                await show_devices_page(callback, db_user, devices_list, page=page, sub_id=sub_id)
+                await show_devices_page(
+                    callback,
+                    db_user,
+                    devices_list,
+                    page=page,
+                    sub_id=sub_id,
+                    add_device=await _fork_add_device_available(db, subscription),
+                )
             else:
                 await callback.answer(
                     texts.t('DEVICE_FETCH_ERROR', '❌ Ошибка получения устройств'),
@@ -1254,12 +1351,19 @@ async def process_device_rename(message: types.Message, db_user: User, db: Async
         # Сообщения от FSM-handler'а — не callback, поэтому отдельный пост.
         devices_list = await _enrich_devices_with_aliases(devices_list, db_user.id)
         pagination = paginate_list(devices_list, page=page, per_page=5)
-        back_cb = f'sm:{sub_id}' if settings.is_multi_tariff_enabled() and sub_id else 'subscription_settings'
+        if settings.is_multi_tariff_enabled() and sub_id:
+            back_cb = f'sm:{sub_id}'
+        else:
+            back_cb = 'menu_subscription' if settings.PREMIUM_THEME_ENABLED else 'subscription_settings'
 
         await message.answer(
             texts.t('DEVICE_RENAME_OPEN_LIST', '📱 Откройте список устройств, чтобы продолжить'),
             reply_markup=get_devices_management_keyboard(
-                pagination.items, pagination, db_user.language, back_callback=back_cb
+                pagination.items,
+                pagination,
+                db_user.language,
+                back_callback=back_cb,
+                add_device=await _fork_add_device_available(db, subscription),
             ),
         )
     except Exception as exc:
@@ -1293,7 +1397,14 @@ async def cancel_device_rename(
             async with service.get_api_client() as api:
                 devices_info = await api.get_user_devices(panel_user_id)
             devices_list = (devices_info or {}).get('devices', []) or []
-            await show_devices_page(callback, db_user, devices_list, page=page, sub_id=sub_id)
+            await show_devices_page(
+                callback,
+                db_user,
+                devices_list,
+                page=page,
+                sub_id=sub_id,
+                add_device=await _fork_add_device_available(db, subscription),
+            )
             await callback.answer(texts.t('DEVICE_RENAME_CANCELLED', '✖️ Переименование отменено'))
             return
         except Exception as exc:
@@ -1386,7 +1497,14 @@ async def handle_single_device_reset(
                                 if not updated_pagination.items and page > 1:
                                     page = page - 1
 
-                                await show_devices_page(callback, db_user, updated_devices, page=page, sub_id=sub_id)
+                                await show_devices_page(
+                                    callback,
+                                    db_user,
+                                    updated_devices,
+                                    page=page,
+                                    sub_id=sub_id,
+                                    add_device=await _fork_add_device_available(db, subscription),
+                                )
                             else:
                                 await callback.message.edit_text(
                                     texts.t(

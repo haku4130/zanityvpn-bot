@@ -45,8 +45,19 @@ from app.database.crud.subscription import get_all_subscriptions_by_user_id
 from app.database.crud.tariff import get_tariff_by_id
 from app.database.crud.user_message import get_random_active_message
 from app.database.models import User
+from app.localization.fork_text import fork_traffic_usage
 from app.localization.texts import Texts
+from app.utils.animated_banner import (
+    RICH_BANNER_TAG,
+    cache_banner_file_id,
+    is_banner_enabled,
+    is_banner_media_error,
+    mark_banner_unavailable,
+    with_banner_media,
+)
 from app.utils.cache import cache
+from app.utils.fork_onboarding import format_days
+from app.utils.fork_subscription import _fork_days_left, _fork_status_label
 from app.utils.formatters import format_username_link
 from app.utils.logo_fingerprint import logo_version
 from app.utils.miniapp_buttons import build_miniapp_startapp_url
@@ -93,6 +104,8 @@ _MEDIA_FETCH_ERROR_MARKERS = (
     'photo_invalid',
     'image_process',
     'wrong type of the web page',
+    # RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND — rich-сообщение: картинку <img> не скачали.
+    'no_media_found',
 )
 
 # Теги, которые допускает sanitize_html, но не понимает rich-HTML: спойлерный
@@ -170,6 +183,25 @@ def _resolve_rich_logo_url() -> str:
     return f'{parsed.scheme}://{parsed.netloc}/cabinet/branding/bot-logo?v={version}'
 
 
+def _logo_explicitly_disabled() -> bool:
+    return (settings.MAIN_MENU_RICH_LOGO_URL or '').strip().lower() in _LOGO_DISABLED_VALUES
+
+
+def _rich_logo_html() -> str:
+    """Шапка rich-сообщения: анимированный баннер, статичная картинка или ничего.
+
+    Явное «без логотипа» в MAIN_MENU_RICH_LOGO_URL убирает и баннер.
+    """
+    if _logo_explicitly_disabled():
+        return ''
+    if is_banner_enabled():
+        return RICH_BANNER_TAG
+    logo_url = _resolve_rich_logo_url()
+    if logo_url:
+        return f'<img src="{html.escape(logo_url, quote=True)}"/>'
+    return ''
+
+
 def _is_media_fetch_error(error: Exception) -> bool:
     text = str(error).lower()
     return any(marker in text for marker in _MEDIA_FETCH_ERROR_MARKERS)
@@ -183,7 +215,13 @@ def _retry_without_logo(error: Exception) -> bool:
     список заведомо неполон: раньше при незнакомой ошибке меню целиком уезжало
     в классику («рич не включается»), хотя достаточно было убрать картинку.
     Повтор ровно один — _mark_logo_unavailable_once взводит флаг до рестарта.
+
+    Анимированный баннер снимается, только если ошибка говорит о медиа: повтор
+    уйдёт со статичной картинкой. Прочие ошибки (сообщение устарело и т.п.) баннер
+    не выключают — меню просто уходит в классику, где баннер тоже есть.
     """
+    if is_banner_enabled():
+        return is_banner_media_error(error) and mark_banner_unavailable(error)
     if not _resolve_rich_logo_url():
         return False
     if not _is_media_fetch_error(error):
@@ -288,6 +326,13 @@ def _sanitize_rich_inline(value: str) -> str:
     value = _SPOILER_SPAN_RE.sub(r'<tg-spoiler>\2</tg-spoiler>', value)
     value = _SPAN_TAG_RE.sub('', value)
     return _IMG_TAG_RE.sub('', value)
+
+
+def _section_heading(inner_html: str) -> str:
+    # С темой форка — жирный абзац: <h3>-<h6> мобильный Telegram набирает с засечками.
+    if settings.PREMIUM_THEME_ENABLED:
+        return f'<p><b>{inner_html}</b></p>'
+    return f'<h6>{inner_html}</h6>'
 
 
 def _rich_text(value: str) -> str:
@@ -556,20 +601,67 @@ async def _build_single_subscription_block(user: User, texts, db: AsyncSession) 
     return '<blockquote>' + '<br>'.join(lines) + '</blockquote>'
 
 
+def _build_fork_subscription_block(user: User, texts) -> str:
+    """Блок подписки с темой форка: три короткие строки в одном абзаце, без таблицы, цитаты и ссылок.
+
+    Статус (жирным), «До даты» и «Трафик · Устройства». Подключение и продление — кнопками под
+    сообщением, поэтому ссылок здесь нет. Тариф не показываем: он может быть один. Шаблоны — из
+    форка (через _rich_text, чтобы сохранить <tg-emoji>), значения из данных экранируются.
+    """
+    subscription = getattr(user, 'subscription', None)
+    if not subscription:
+        return f'<p>{_rich_text(texts.FORK_SUB_NONE)}</p>'
+
+    lines = [f'<b>{_rich_text(_fork_status_label(subscription, texts))}</b>']
+
+    end_date = getattr(subscription, 'end_date', None)
+    if end_date:
+        until = html.escape(format_local_datetime(end_date, '%d.%m.%Y'))
+        if end_date > datetime.now(UTC):
+            relative = _tg_time(end_date, 'r', format_days(texts, _fork_days_left(subscription)))
+            until = f'{until} · {relative}'
+        lines.append(_rich_text(texts.FORK_SUB_UNTIL).replace('{date}', until))
+
+    actual_status = (getattr(subscription, 'actual_status', None) or '').lower()
+    if actual_status in {'active', 'trial', 'limited'}:
+        parts = [
+            _rich_text(texts.FORK_SUB_TRAFFIC_PART).replace(
+                '{traffic}',
+                html.escape(
+                    fork_traffic_usage(
+                        texts,
+                        getattr(subscription, 'traffic_used_gb', 0),
+                        getattr(subscription, 'traffic_limit_gb', 0),
+                    )
+                ),
+            )
+        ]
+        device_limit = getattr(subscription, 'device_limit', None)
+        if device_limit is not None:
+            devices = html.escape(Texts.format_device_limit(device_limit))
+            parts.append(_rich_text(texts.FORK_SUB_DEVICES_PART).replace('{devices}', devices))
+        lines.append(' · '.join(parts))
+
+    return f'<p>{"<br>".join(lines)}</p>'
+
+
 async def build_main_menu_rich_html(user: User, texts, db: AsyncSession) -> str:
     """Собирает rich-HTML главного меню (контент, без клавиатуры)."""
     blocks: list[str] = []
 
-    logo_url = _resolve_rich_logo_url()
-    if logo_url:
-        blocks.append(f'<img src="{html.escape(logo_url, quote=True)}"/>')
+    logo_html = _rich_logo_html()
+    if logo_html:
+        blocks.append(logo_html)
 
     # full_name подставляет username, когда имени нет (см. User.full_name), — только
     # в этом случае показываем логин ссылкой на профиль, а не голым текстом.
     username = getattr(user, 'username', None)
     has_name = bool(getattr(user, 'first_name', None) or getattr(user, 'last_name', None))
     user_name = format_username_link(username) if username and not has_name else html.escape(user.full_name or '')
-    blocks.append(f'<h4>👤 {user_name}</h4>')
+    if settings.PREMIUM_THEME_ENABLED:
+        blocks.append(f'<p><b>{user_name}</b></p>')
+    else:
+        blocks.append(f'<h4>👤 {user_name}</h4>')
     blocks.append('<hr/>')
 
     if settings.is_multi_tariff_enabled():
@@ -584,20 +676,37 @@ async def build_main_menu_rich_html(user: User, texts, db: AsyncSession) -> str:
             summary = f'<b>{_rich_text(heading)} ({len(subscriptions)})</b>'
             blocks.append(f'<details><summary>{summary}</summary>{subscription_block}</details>')
         else:
-            blocks.append(f'<h6>{_rich_text(heading)}</h6>')
+            blocks.append(_section_heading(_rich_text(heading)))
             blocks.append(subscription_block)
+    elif settings.PREMIUM_THEME_ENABLED:
+        # Без заголовка «📱 Подписка»: жирная строка статуса и так называет раздел.
+        blocks.append(_build_fork_subscription_block(user, texts))
     else:
         heading = texts.t('MAIN_MENU_RICH_SUBSCRIPTION_HEADING', '📱 Подписка')
-        blocks.append(f'<h6>{_rich_text(heading)}</h6>')
+        blocks.append(_section_heading(_rich_text(heading)))
         blocks.append(await _build_single_subscription_block(user, texts, db))
 
     trial_link = _trial_offer_link(user, texts)
     if trial_link:
         blocks.append(f'<p>{trial_link}</p>')
 
+    if settings.PREMIUM_THEME_ENABLED:
+        # С темой форка разделы (шапка, подписка, баланс, футер) разделены линиями.
+        blocks.append('<hr/>')
+
     balance_template = texts.t('MAIN_MENU_RICH_BALANCE', '💰 Баланс: {balance}')
     balance_value = f'<b>{html.escape(settings.format_price(user.balance_kopeks))}</b>'
     blocks.append(f'<p>{_rich_text(balance_template).replace("{balance}", balance_value)}</p>')
+
+    if (
+        settings.PREMIUM_THEME_ENABLED
+        and settings.is_referral_program_enabled()
+        and settings.REFERRAL_COMMISSION_PERCENT > 0
+    ):
+        hint = texts.get('FORK_MENU_REFERRAL_HINT')
+        if hint:
+            percent = html.escape(str(settings.REFERRAL_COMMISSION_PERCENT))
+            blocks.append(f'<p>{_rich_text(hint).replace("{percent}", percent)}</p>')
 
     hint_sections: list[str] = []
     try:
@@ -656,9 +765,11 @@ def _strip_tg_time(rich_html: str) -> str:
 
 
 def _input_rich_message(rich_html: str, language: str | None) -> InputRichMessage:
-    return prepare_rich_message(
-        rich_html,
-        is_rtl=True if (language or '').lower() in _RTL_LANGUAGES else None,
+    return with_banner_media(
+        prepare_rich_message(
+            rich_html,
+            is_rtl=True if (language or '').lower() in _RTL_LANGUAGES else None,
+        )
     )
 
 
@@ -761,6 +872,7 @@ async def try_send_rich_main_menu(
 
     try:
         sent = await _send_rich_menu(bot, chat_id, rich_html, keyboard, db_user.language)
+        cache_banner_file_id(sent)
         await remember_live_menu(chat_id, getattr(sent, 'message_id', None), db_user, texts)
         return True
     except TelegramForbiddenError:
@@ -840,7 +952,7 @@ async def try_edit_rich_main_menu(
         if is_editable_as_rich:
             # parse_mode=None явно: иначе дефолтный parse_mode бота (HTML) сериализуется
             # в запрос рядом с rich_message.
-            await bot(
+            edited = await bot(
                 EditMessageText(
                     chat_id=chat_id,
                     message_id=message.message_id,
@@ -849,6 +961,7 @@ async def try_edit_rich_main_menu(
                     parse_mode=None,
                 )
             )
+            cache_banner_file_id(edited)
             menu_message_id = message.message_id
         else:
             # Фото/медиа-сообщение (логотип) или недоступное (>48ч) нельзя превратить
@@ -864,6 +977,7 @@ async def try_edit_rich_main_menu(
                     logger.debug('Не удалось удалить сообщение перед rich-меню', error=str(delete_error))
                     return False
             sent = await _send_rich_menu(bot, chat_id, rich_html, keyboard, language)
+            cache_banner_file_id(sent)
             menu_message_id = getattr(sent, 'message_id', None)
         await remember_live_menu(chat_id, menu_message_id, db_user, texts)
         return True

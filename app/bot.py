@@ -8,6 +8,8 @@ from app.handlers import (
     balance,
     common,
     contests as user_contests,
+    fork_menu,
+    main_menu_button,
     menu,
     polls as user_polls,
     promocode,
@@ -76,6 +78,7 @@ from app.middlewares.context_binding import ContextVarsMiddleware
 from app.middlewares.display_name_restriction import DisplayNameRestrictionMiddleware
 from app.middlewares.global_error import GlobalErrorMiddleware
 from app.middlewares.logging import LoggingMiddleware
+from app.middlewares.main_menu_button import MainMenuButtonMiddleware
 from app.middlewares.maintenance import MaintenanceMiddleware
 from app.middlewares.subscription_checker import SubscriptionStatusMiddleware
 from app.middlewares.throttling import ThrottlingMiddleware
@@ -186,11 +189,17 @@ async def setup_bot() -> tuple[Bot, Dispatcher]:
     dp.message.middleware(SubscriptionStatusMiddleware())
     dp.callback_query.middleware(SubscriptionStatusMiddleware())
     dp.pre_checkout_query.middleware(SubscriptionStatusMiddleware())
+    main_menu_button_middleware = MainMenuButtonMiddleware()
+    dp.message.middleware(main_menu_button_middleware)
+    dp.callback_query.middleware(main_menu_button_middleware)
     # Первыми: ответ на промпт автоучёта не должен уйти в FSM-хендлеры других разделов
     admin_infra_billing.register_handlers(dp)
+    # Кнопка «Главное меню» — до остальных FSM-хендлеров: из любого ввода ведёт в меню
+    main_menu_button.register_handlers(dp)
     support.register_command_handlers(dp)
     start.register_handlers(dp)
     menu.register_handlers(dp)
+    fork_menu.register_handlers(dp)
     subscription.register_handlers(dp)
     register_gift_handlers(dp)
     balance.register_balance_handlers(dp)

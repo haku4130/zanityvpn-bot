@@ -1,13 +1,15 @@
 import math
+import re
 from datetime import UTC, datetime
 
 import structlog
 from aiogram import types
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import PERIOD_PRICES, settings
 from app.database.models import User
+from app.localization.fork_text import fork_text
 from app.localization.loader import DEFAULT_LANGUAGE
 from app.localization.texts import get_texts
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
@@ -25,6 +27,19 @@ from app.utils.subscription_utils import (
 
 
 logger = structlog.get_logger(__name__)
+
+
+def _fork_primary_action(user, subscription) -> str | None:
+    if not settings.PREMIUM_THEME_ENABLED:
+        return None
+    from app.services.menu_layout.fork_layout import resolve_primary_action
+
+    try:
+        return resolve_primary_action(user, subscription)
+    except Exception:
+        # Меню без главной кнопки лучше, чем меню, которое не открылось.
+        logger.error('Не удалось выбрать главное действие меню форка', exc_info=True)
+        return None
 
 
 def add_subscription_mirror_selector(
@@ -189,6 +204,7 @@ async def get_main_menu_keyboard_async(
             registration_days=registration_days,
             promo_group_id=promo_group_id,
             has_autopay=has_autopay,
+            primary_action=_fork_primary_action(user, subscription),
         )
 
         return add_subscription_mirror_selector(
@@ -1172,6 +1188,7 @@ def get_subscription_keyboard(
     is_trial: bool = False,
     subscription=None,
     gift_enabled: bool = False,
+    multiple_tariffs: bool = False,
     cispay_recurring: bool = False,
 ) -> InlineKeyboardMarkup:
     from app.config import settings
@@ -1396,6 +1413,101 @@ def get_subscription_keyboard(
     keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')])
 
     return add_subscription_mirror_selector(InlineKeyboardMarkup(inline_keyboard=keyboard), subscription, language)
+
+
+def _fork_connect_button(texts, subscription, style: str) -> InlineKeyboardButton:
+    """«Подключиться» по CONNECT_BUTTON_MODE — те же варианты, что у апстрима, но с подписью форка."""
+    label = texts.FORK_BUTTON_CONNECT
+    link = get_display_subscription_link(subscription) if subscription else None
+    mode = settings.CONNECT_BUTTON_MODE
+    if mode == 'miniapp_custom' and settings.MINIAPP_CUSTOM_URL:
+        return InlineKeyboardButton(text=label, web_app=types.WebAppInfo(url=settings.MINIAPP_CUSTOM_URL), style=style)
+    if link and mode == 'miniapp_subscription':
+        return InlineKeyboardButton(text=label, web_app=types.WebAppInfo(url=link), style=style)
+    if link and mode == 'link':
+        return InlineKeyboardButton(text=label, url=link, style=style)
+    if link and mode == 'happ_cryptolink':
+        return InlineKeyboardButton(text=label, callback_data='open_subscription_link', style=style)
+    return InlineKeyboardButton(text=label, callback_data='subscription_connect', style=style)
+
+
+def fork_device_purchase_available(tariff) -> bool:
+    """Можно ли докупить устройство — те же условия, что у «📱 Изменить устройства» в настройках.
+
+    У тарифа задана цена устройства, а без тарифа — включён выбор устройств.
+    """
+    if tariff is not None:
+        return (getattr(tariff, 'device_price_kopeks', None) or 0) > 0
+    return settings.is_devices_selection_enabled()
+
+
+def _fork_subscription_ended(subscription) -> bool:
+    return (getattr(subscription, 'actual_status', None) or '') in ('expired', 'disabled')
+
+
+# Telegram принимает в copy_text не больше 256 символов — длиннее ссылку сломала бы всё сообщение.
+_COPY_TEXT_MAX = 256
+
+
+def _fork_subscription_more_buttons(
+    texts, subscription, *, is_trial: bool, gift_enabled: bool, multiple_tariffs: bool
+) -> list[InlineKeyboardButton]:
+    """Второстепенные действия экрана «Подписка» для подменю «Ещё» — все без цвета."""
+    buttons: list[InlineKeyboardButton] = []
+    ended = _fork_subscription_ended(subscription)
+    tariff = getattr(subscription, 'tariff', None) if subscription else None
+    is_daily_tariff = bool(tariff and getattr(tariff, 'is_daily', False))
+
+    # Ссылка — тогда же, когда её показывает текст экрана: подписка действует и ссылка не скрыта.
+    link = get_display_subscription_link(subscription) if subscription else None
+    in_use = (getattr(subscription, 'actual_status', None) or '') in ('active', 'trial')
+    if link and in_use and not settings.should_hide_subscription_link() and len(link) <= _COPY_TEXT_MAX:
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_COPY_LINK, copy_text=CopyTextButton(text=link)))
+
+    if not is_trial:
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_SETTINGS, callback_data='subscription_settings'))
+    if gift_enabled:
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_GIFT, callback_data='subscription_gift'))
+    if is_trial:
+        return buttons
+
+    # Смена тарифа закончившейся подписке недоступна, а покупка (menu_buy) синяя по таблице темы —
+    # её даёт «Тарифы» главного меню; здесь тариф — только у действующей подписки.
+    if multiple_tariffs and settings.is_tariffs_mode() and subscription and not ended:
+        is_free_tariff = bool(tariff and getattr(tariff, 'is_free', False) and settings.TARIFF_SWITCH_RESET_FREE_DAYS)
+        tariff_callback = 'tariff_switch' if (is_daily_tariff or is_free_tariff) else 'instant_switch'
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_TARIFF, callback_data=tariff_callback))
+
+    if settings.ENABLE_AUTOPAY and not is_daily_tariff:
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_AUTOPAY, callback_data='subscription_autopay'))
+
+    show_traffic_topup = False
+    if subscription and (subscription.traffic_limit_gb or 0) > 0:
+        if settings.is_tariffs_mode() and tariff:
+            show_traffic_topup = tariff.can_topup_traffic()
+        elif settings.is_traffic_topup_enabled() and not settings.is_traffic_topup_blocked():
+            show_traffic_topup = True
+    if show_traffic_topup:
+        buttons.append(InlineKeyboardButton(text=texts.FORK_BUTTON_BUY_TRAFFIC, callback_data='buy_traffic'))
+    return buttons
+
+
+def get_subscription_more_keyboard(
+    language: str,
+    subscription,
+    *,
+    is_trial: bool,
+    gift_enabled: bool,
+    multiple_tariffs: bool = False,
+) -> InlineKeyboardMarkup:
+    """Подменю «Ещё» экрана «Подписка» (тема форка); «Назад» рисует экран подписки заново."""
+    texts = get_texts(language)
+    buttons = _fork_subscription_more_buttons(
+        texts, subscription, is_trial=is_trial, gift_enabled=gift_enabled, multiple_tariffs=multiple_tariffs
+    )
+    rows = [[button] for button in buttons]
+    rows.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def get_payment_methods_keyboard_with_cart(
@@ -1717,6 +1829,9 @@ def get_balance_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMark
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
+_LEADING_TG_EMOJI_RE = re.compile(r'^(<tg-emoji\b[^>]*>[^<]*</tg-emoji>)\s*')
+
+
 def _payment_callback_method(data: str) -> str:
     if data.startswith('topup_amount|'):
         parts = data.split('|')
@@ -1741,7 +1856,10 @@ def _apply_payment_name_overrides(
                     override = texts.t('PAYMENT_SBP_PROVIDER').format(provider=override)
                 elif method == 'yookassa':
                     override = texts.t('PAYMENT_CARD_PROVIDER').format(provider=override)
-                row[idx] = button.model_copy(update={'text': override})
+                # Под темой значок кнопки — ведущий <tg-emoji>; имя из кабинета его не стирает.
+                icon = _LEADING_TG_EMOJI_RE.match(button.text) if settings.PREMIUM_THEME_ENABLED else None
+                text = f'{icon.group(1)} {override.strip()}' if icon else override
+                row[idx] = button.model_copy(update={'text': text})
 
 
 def _apply_payment_method_order(keyboard: list[list[InlineKeyboardButton]]) -> None:
@@ -2034,7 +2152,10 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text=texts.t('PAYMENT_ROLLYPAY', f'💳 {rollypay_name}'),
+                    text=texts.t(
+                        'PAYMENT_ROLLYPAY',
+                        fork_text(texts, 'FORK_BUTTON_PAY_VIA', f'💳 {rollypay_name}').replace('{name}', rollypay_name),
+                    ),
                     callback_data=_build_callback('rollypay'),
                 )
             ]
@@ -2565,24 +2686,28 @@ def get_autopay_notification_keyboard(subscription_id: int, language: str = DEFA
 def get_referral_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
     texts = get_texts(language)
 
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                text=texts.t('CREATE_INVITE_BUTTON', '📝 Создать приглашение'), callback_data='referral_create_invite'
-            )
-        ],
-        [InlineKeyboardButton(text=texts.t('SHOW_QR_BUTTON', '📱 Показать QR код'), callback_data='referral_show_qr')],
-        [
-            InlineKeyboardButton(
-                text=texts.t('REFERRAL_LIST_BUTTON', '👥 Список рефералов'), callback_data='referral_list'
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=texts.t('REFERRAL_ANALYTICS_BUTTON', '📊 Аналитика'), callback_data='referral_analytics'
-            )
-        ],
-    ]
+    invite_button = InlineKeyboardButton(
+        text=texts.t('CREATE_INVITE_BUTTON', '📝 Создать приглашение'), callback_data='referral_create_invite'
+    )
+    qr_button = InlineKeyboardButton(
+        text=texts.t('SHOW_QR_BUTTON', '📱 Показать QR код'), callback_data='referral_show_qr'
+    )
+    list_button = InlineKeyboardButton(
+        text=texts.t('REFERRAL_LIST_BUTTON', '👥 Список рефералов'), callback_data='referral_list'
+    )
+    analytics_button = InlineKeyboardButton(
+        text=texts.t('REFERRAL_ANALYTICS_BUTTON', '📊 Аналитика'), callback_data='referral_analytics'
+    )
+
+    if settings.PREMIUM_THEME_ENABLED:
+        # Главное действие экрана — позвать друга (единственная зелёная кнопка); остальное вторично.
+        keyboard = [
+            [invite_button.model_copy(update={'style': 'success'})],
+            [list_button, analytics_button],
+            [qr_button],
+        ]
+    else:
+        keyboard = [[invite_button], [qr_button], [list_button], [analytics_button]]
 
     # Кнопка появляется, только когда админ разрешил хотя бы одну из настроек:
     # экран, на котором нечего менять, обещает влияние, которого нет.
@@ -2622,30 +2747,40 @@ def get_support_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMark
     except Exception:
         tickets_enabled = True
         contact_enabled = True
-    rows: list[list[InlineKeyboardButton]] = []
+    create_button = InlineKeyboardButton(
+        text=texts.t('CREATE_TICKET_BUTTON', '🎫 Создать тикет'), callback_data='create_ticket'
+    )
+    my_tickets_button = InlineKeyboardButton(
+        text=texts.t('MY_TICKETS_BUTTON', '📋 Мои тикеты'), callback_data='my_tickets'
+    )
+    contact_button = None
+    if contact_enabled and settings.get_support_contact_url():
+        contact_button = InlineKeyboardButton(
+            text=texts.t('CONTACT_SUPPORT_BUTTON', '💬 Связаться с поддержкой'),
+            url=settings.get_support_contact_url() or 'https://t.me/',
+        )
+    back_button = InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')
+
+    if settings.PREMIUM_THEME_ENABLED:
+        # Главное действие — написать: обращением в боте, а если режим «только контакт» — напрямую.
+        rows: list[list[InlineKeyboardButton]] = []
+        if tickets_enabled:
+            rows.append([create_button.model_copy(update={'style': 'success'})])
+            rows.append([my_tickets_button] + ([contact_button] if contact_button else []))
+        elif contact_button:
+            rows.append([contact_button.model_copy(update={'style': 'success'})])
+        rows.append([back_button])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    rows = []
     # Tickets
     if tickets_enabled:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=texts.t('CREATE_TICKET_BUTTON', '🎫 Создать тикет'), callback_data='create_ticket'
-                )
-            ]
-        )
-        rows.append(
-            [InlineKeyboardButton(text=texts.t('MY_TICKETS_BUTTON', '📋 Мои тикеты'), callback_data='my_tickets')]
-        )
+        rows.append([create_button])
+        rows.append([my_tickets_button])
     # Direct contact
-    if contact_enabled and settings.get_support_contact_url():
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=texts.t('CONTACT_SUPPORT_BUTTON', '💬 Связаться с поддержкой'),
-                    url=settings.get_support_contact_url() or 'https://t.me/',
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')])
+    if contact_button:
+        rows.append([contact_button])
+    rows.append([back_button])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3025,11 +3160,15 @@ def get_change_devices_keyboard(
     start_range = max(min_devices, min(current_devices - 3, max_devices - 6))
     end_range = min(max_devices + 1, max(current_devices + 4, 7))
 
+    fork_theme = settings.PREMIUM_THEME_ENABLED
     for devices_count in range(start_range, end_range):
+        fork_label = None
         if devices_count == current_devices:
             emoji = '✅'
             action_text = ' (текущее)'
             price_text = ''
+            if fork_theme:
+                fork_label = texts.FORK_DEVICES_OPTION_CURRENT.format(count=devices_count)
         elif devices_count > current_devices:
             emoji = '➕'
 
@@ -3050,20 +3189,34 @@ def get_change_devices_keyboard(
                 if discount_percent > 0 and total_discount > 0:
                     price_text += f' (скидка {discount_percent}%: -{total_discount // 100}₽)'
                 action_text = ''
+                if fork_theme:
+                    # Срок «за N дн.» одинаков у всех кнопок — он в тексте экрана, не в подписи.
+                    # Цена — тем же форматом, что в подтверждении, чтобы кнопка и экран не расходились.
+                    fork_label = texts.FORK_DEVICES_OPTION_MORE.format(
+                        count=devices_count, price=texts.format_price(total_price)
+                    )
             else:
                 price_text = ' (бесплатно)'
                 action_text = ''
+                if fork_theme:
+                    fork_label = texts.FORK_DEVICES_OPTION_FREE.format(count=devices_count)
         else:
             emoji = '➖'
             action_text = ''
             price_text = ' (без возврата)'
+            if fork_theme:
+                fork_label = texts.FORK_DEVICES_OPTION_LESS.format(count=devices_count)
 
-        button_text = f'{emoji} {devices_count} устр.{action_text}{price_text}'
+        button_text = fork_label or f'{emoji} {devices_count} устр.{action_text}{price_text}'
 
         buttons.append([InlineKeyboardButton(text=button_text, callback_data=f'change_devices_{devices_count}')])
 
     if current_devices < start_range or current_devices >= end_range:
-        current_button = f'✅ {current_devices} устр. (текущее)'
+        current_button = (
+            texts.FORK_DEVICES_OPTION_CURRENT.format(count=current_devices)
+            if fork_theme
+            else f'✅ {current_devices} устр. (текущее)'
+        )
         buttons.insert(
             0, [InlineKeyboardButton(text=current_button, callback_data=f'change_devices_{current_devices}')]
         )
@@ -3080,6 +3233,8 @@ def get_confirm_change_devices_keyboard(
     back_callback: str = 'subscription_settings',
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
+    # Под темой подтверждение зелёное явно (в таблице темы для него правила нет), «Отмена» — без цвета и иконки.
+    fork_theme = settings.PREMIUM_THEME_ENABLED
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -3087,9 +3242,14 @@ def get_confirm_change_devices_keyboard(
                 InlineKeyboardButton(
                     text=texts.t('CONFIRM_CHANGE_BUTTON', '✅ Подтвердить изменение'),
                     callback_data=f'confirm_change_devices_{new_devices_count}_{price}',
+                    style='success' if fork_theme else None,
                 )
             ],
-            [InlineKeyboardButton(text=texts.CANCEL, callback_data=back_callback)],
+            [
+                InlineKeyboardButton(
+                    text=texts.FORK_BUTTON_CANCEL if fork_theme else texts.CANCEL, callback_data=back_callback
+                )
+            ],
         ]
     )
 
@@ -3545,6 +3705,7 @@ def get_devices_management_keyboard(
     pagination,
     language: str = DEFAULT_LANGUAGE,
     back_callback: str = 'subscription_settings',
+    add_device: bool = False,
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
 
@@ -3566,13 +3727,14 @@ def get_devices_management_keyboard(
 
         # Ряд: pencil-кнопка переименования (компактная иконка) + сброс
         # устройства с его лейблом (исторический callback).
+        reset_label = fork_text(texts, 'FORK_BUTTON_DEVICE_RESET', '🔄 {device}').format(device=device_info)
         keyboard.append(
             [
                 InlineKeyboardButton(
                     text=texts.t('DEVICE_RENAME_BUTTON', '✏️'),
                     callback_data=f'device_rename_{i}_{pagination.page}',
                 ),
-                InlineKeyboardButton(text=f'🔄 {device_info}', callback_data=f'reset_device_{i}_{pagination.page}'),
+                InlineKeyboardButton(text=reset_label, callback_data=f'reset_device_{i}_{pagination.page}'),
             ]
         )
 
@@ -3604,9 +3766,21 @@ def get_devices_management_keyboard(
             InlineKeyboardButton(
                 text=texts.t('RESET_ALL_DEVICES_BUTTON', '🔄 Сбросить все устройства'),
                 callback_data='reset_all_devices',
+                # Необратимое действие: под темой красная явно (в таблице темы для него правила нет).
+                style='danger' if settings.PREMIUM_THEME_ENABLED else None,
             )
         ]
     )
+
+    if add_device:
+        # Тема форка: докупка устройства — со списка устройств (с экрана подписки кнопка ушла).
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.FORK_BUTTON_ADD_DEVICE, callback_data='subscription_change_devices', style='primary'
+                )
+            ]
+        )
 
     keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
 
@@ -3704,7 +3878,9 @@ def get_updated_subscription_settings_keyboard(
             ]
         )
 
-    keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')])
+    # menu_subscription таблица темы красит в синий, а «Назад» должен быть без цвета — алиас back_*.
+    back_callback = 'back_to_subscription' if settings.PREMIUM_THEME_ENABLED else 'menu_subscription'
+    keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
@@ -3823,6 +3999,25 @@ def get_ticket_view_keyboard(
     texts = get_texts(language)
     keyboard = []
 
+    if settings.PREMIUM_THEME_ENABLED:
+        # Главное действие карточки — ответить (единственная зелёная кнопка); закрытому обращению отвечать нельзя.
+        if not is_closed:
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        text=fork_text(texts, 'FORK_TICKET_REPLY_BUTTON', '💬 Ответить'),
+                        callback_data=f'reply_ticket_{ticket_id}',
+                        style='success',
+                    ),
+                    InlineKeyboardButton(
+                        text=fork_text(texts, 'FORK_TICKET_CLOSE_BUTTON', '🔒 Закрыть тикет'),
+                        callback_data=f'close_ticket_{ticket_id}',
+                    ),
+                ]
+            )
+        keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='my_tickets')])
+        return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
     if not is_closed:
         keyboard.append(
             [
@@ -3848,14 +4043,10 @@ def get_ticket_view_keyboard(
 
 def get_ticket_reply_cancel_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
     texts = get_texts(language)
+    # CANCEL_REPLY делят с админкой, поэтому текст форка лежит в своём ключе.
+    label = fork_text(texts, 'FORK_TICKET_REPLY_CANCEL_BUTTON', texts.t('CANCEL_REPLY', '❌ Отменить ответ'))
     return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=texts.t('CANCEL_REPLY', '❌ Отменить ответ'), callback_data='cancel_ticket_reply'
-                )
-            ]
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text=label, callback_data='cancel_ticket_reply')]]
     )
 
 

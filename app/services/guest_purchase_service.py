@@ -1,6 +1,7 @@
 """Service for guest (unauthenticated) purchases via landing pages."""
 
 import asyncio
+import html as html_mod
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
 
 import structlog
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +46,8 @@ from app.database.models import (
     User,
     _aware,
 )
+from app.localization.fork_text import fork_period, has_fork_text
+from app.localization.texts import get_texts
 from app.services.registration_access_service import (
     RegistrationAccessContext,
     RegistrationAccessDecision,
@@ -1147,6 +1151,79 @@ def _get_receipt_contact(purchase: GuestPurchase, user: User) -> tuple[int | Non
     return None, None
 
 
+def build_gift_received_message(
+    language: str | None,
+    *,
+    tariff_name: str,
+    period_days: int | None,
+    gift_from: str | None,
+    gift_message: str | None,
+    purchase_id: int,
+    is_pending_activation: bool,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Текст и кнопка уведомления «Вам подарили подписку».
+
+    Без темы форка — локализованный текст апстрима. Под темой — текст и кнопка на языке получателя
+    (срок со склонением); данные дарителя и тариф экранируются, шаблоны — нет.
+    """
+    safe_tariff = html_mod.escape(tariff_name) if tariff_name else ''
+    callback_data = f'gift_activate:{purchase_id}'
+
+    texts = get_texts(language or settings.DEFAULT_LANGUAGE) if settings.PREMIUM_THEME_ENABLED else None
+    # Язык без слоя форка (например, 'tr') получает прежний текст апстрима, а не пустое сообщение.
+    if texts is not None and has_fork_text(texts, 'FORK_GIFT_RECEIVED'):
+        period = fork_period(texts, period_days) if period_days else ''
+        tariff_text = f'{safe_tariff} · {period}' if safe_tariff and period else (safe_tariff or period)
+        text = texts.FORK_GIFT_RECEIVED.format(
+            tariff_text=tariff_text,
+            gift_from=texts.FORK_GIFT_FROM.format(name=html_mod.escape(gift_from)) if gift_from else '',
+            gift_message=texts.FORK_GIFT_MESSAGE.format(message=html_mod.escape(gift_message)) if gift_message else '',
+        )
+        keyboard = None
+        if is_pending_activation:
+            text += texts.FORK_GIFT_PENDING
+            keyboard = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=texts.FORK_GIFT_ACTIVATE_BUTTON,
+                            callback_data=callback_data,
+                            style='success',
+                        )
+                    ]
+                ]
+            )
+        return text, keyboard
+
+    texts = get_texts(language)
+    from_line = (
+        texts.t('REFERRAL_GIFT_UI_031', '\nОт: {value1}').format(value1=html_mod.escape(gift_from)) if gift_from else ''
+    )
+    message_block = f'\n\n"{html_mod.escape(gift_message)}"' if gift_message else ''
+    period_text = texts.t('REFERRAL_GIFT_UI_032', '{value1} дн.').format(value1=period_days) if period_days else ''
+    tariff_text = f'{safe_tariff} — {period_text}' if safe_tariff else period_text
+
+    text = texts.t('REFERRAL_GIFT_UI_030', '🎁 <b>Вам подарили VPN подписку!</b>\n{value1}{value2}{value3}').format(
+        value1=tariff_text, value2=from_line, value3=message_block
+    )
+    keyboard = None
+    if is_pending_activation:
+        text += texts.t(
+            'REFERRAL_GIFT_UI_033',
+            '\n\nУ вас уже есть активная подписка. Нажмите кнопку ниже, чтобы активировать подарок (текущая подписка будет заменена).',
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=texts.t('REFERRAL_GIFT_UI_034', 'Активировать подарок'), callback_data=callback_data
+                    )
+                ]
+            ]
+        )
+    return text, keyboard
+
+
 async def _send_telegram_gift_notification(
     purchase: GuestPurchase,
     *,
@@ -1161,53 +1238,17 @@ async def _send_telegram_gift_notification(
         return
 
     try:
-        import html as html_mod
-
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
         from app.bot_factory import create_bot
-        from app.localization.texts import get_texts
 
-        texts = get_texts(getattr(user, 'language', None))
-
-        gift_from = ''
-        if purchase.contact_value:
-            safe_name = html_mod.escape(purchase.contact_value)
-            gift_from = texts.t('REFERRAL_GIFT_UI_031', '\nОт: {value1}').format(value1=safe_name)
-
-        gift_msg = ''
-        if purchase.gift_message:
-            safe_msg = html_mod.escape(purchase.gift_message)
-            gift_msg = f'\n\n"{safe_msg}"'
-
-        safe_tariff = html_mod.escape(tariff_name) if tariff_name else ''
-        period_text = (
-            texts.t('REFERRAL_GIFT_UI_032', '{value1} дн.').format(value1=purchase.period_days)
-            if purchase.period_days
-            else ''
+        text, keyboard = build_gift_received_message(
+            user.language,
+            tariff_name=tariff_name,
+            period_days=purchase.period_days,
+            gift_from=purchase.contact_value,
+            gift_message=purchase.gift_message,
+            purchase_id=purchase.id,
+            is_pending_activation=is_pending_activation,
         )
-        tariff_text = f'{safe_tariff} — {period_text}' if safe_tariff else period_text
-
-        text = texts.t('REFERRAL_GIFT_UI_030', '🎁 <b>Вам подарили VPN подписку!</b>\n{value1}{value2}{value3}').format(
-            value1=tariff_text, value2=gift_from, value3=gift_msg
-        )
-
-        keyboard = None
-        if is_pending_activation:
-            text += texts.t(
-                'REFERRAL_GIFT_UI_033',
-                '\n\nУ вас уже есть активная подписка. Нажмите кнопку ниже, чтобы активировать подарок (текущая подписка будет заменена).',
-            )
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=texts.t('REFERRAL_GIFT_UI_034', 'Активировать подарок'),
-                            callback_data=f'gift_activate:{purchase.id}',
-                        )
-                    ]
-                ]
-            )
 
         async with create_bot() as bot:
             await bot.send_message(

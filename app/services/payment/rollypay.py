@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
+from app.localization.texts import get_texts
 from app.services.rollypay_service import rollypay_service
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.user_utils import format_referrer_info
@@ -25,6 +26,23 @@ ROLLYPAY_STATUS_MAP: dict[str, tuple[str, bool]] = {
     'canceled': ('canceled', False),
     'chargeback': ('chargeback', False),
 }
+
+
+def _topup_success_text(user: Any, payment: Any, display_name: str, transaction: Any) -> str:
+    """Сообщение «Пополнение успешно». Под темой форка — сумма и баланс, без способа и номера транзакции, на языке пользователя."""
+    if settings.PREMIUM_THEME_ENABLED:
+        texts = get_texts(getattr(user, 'language', None) or 'ru')
+        return texts.FORK_TOPUP_SUCCESS.replace('{amount}', settings.format_price(payment.amount_kopeks)).replace(
+            '{balance}', settings.format_price(getattr(user, 'balance_kopeks', 0) or 0)
+        )
+    return (
+        get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
+        .t(
+            'PAYMENT_NOTICE_000',
+            '✅ <b>Пополнение успешно!</b>\n\n💰 Сумма: {v0}\n💳 Способ: {v1}\n🆔 Транзакция: {v2}\n\nБаланс пополнен автоматически!',
+        )
+        .format(v0=settings.format_price(payment.amount_kopeks), v1=display_name, v2=transaction.id)
+    )
 
 
 class RollyPayPaymentMixin:

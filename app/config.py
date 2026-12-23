@@ -1359,8 +1359,22 @@ class Settings(BaseSettings):
     LOGO_FILE: str = 'vpn_logo.png'
     # Анимированный баннер (MP4 без звука) вместо статичного логотипа: и в фото-
     # сообщениях экранов, и в шапке rich-меню/уведомлений. Если Telegram откажет,
+    # бот до рестарта вернётся к статичному логотипу (LOGO_FILE / MAIN_MENU_RICH_LOGO_URL).
+    ANIMATED_BANNER_ENABLED: bool = False
+    ANIMATED_BANNER_FILE: str = 'assets/bot-banner.mp4'
     SKIP_RULES_ACCEPT: bool = False
     SKIP_REFERRAL_CODE: bool = False
+
+    # Оформление под Telegram Premium владельца бота (форк): тексты из
+    # app/localization/fork/, анимированные иконки и цвета кнопок через
+    # PremiumThemeMiddleware, новый путь новичка. Выключение — мгновенный откат.
+    PREMIUM_THEME_ENABLED: bool = False
+    # Язык нового пользователя — из настроек Telegram (language_code), без экрана
+    # выбора. Кнопка «Язык» в меню по-прежнему зависит от LANGUAGE_SELECTION_ENABLED.
+    LANGUAGE_AUTO_DETECT: bool = False
+    # Постоянная reply-кнопка «🏠 Главное меню» внизу чата (форк). Выключение только
+    # перестаёт ставить её новым пользователям; у кого стоит — остаётся и работает.
+    MAIN_MENU_REPLY_BUTTON_ENABLED: bool = True
 
     DEFAULT_LANGUAGE: str = 'ru'
     AVAILABLE_LANGUAGES: str = 'ru,en,ua,zh,fa'

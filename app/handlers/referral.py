@@ -15,11 +15,13 @@ from app.config import settings
 from app.database.models import User
 from app.keyboards.inline import get_referral_keyboard
 from app.keyboards.withdrawal import get_withdrawal_request_keyboard
+from app.localization.fork_text import fork_text
 from app.localization.texts import get_texts
 from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
 from app.services.referral_reward_service import format_reward_total
 from app.services.referral_withdrawal_service import referral_withdrawal_service
 from app.states import ReferralWithdrawalStates
+from app.utils.formatting import shorten_text
 from app.utils.photo_message import edit_or_answer_photo
 from app.utils.user_utils import (
     get_detailed_referral_list,
@@ -53,6 +55,135 @@ async def _reward_tariff_names(db) -> dict[int, str]:
     return {row.id: row.name for row in result.all()}
 
 
+# Имена рефералов в списках делят подпись к логотипу (1024 знака) с остальным текстом.
+_FORK_NAME_LIMIT = 30
+_REFERRALS_PER_PAGE = 10
+
+
+def _fork_name(value) -> str:
+    """Имя реферала для списков под темой: укорочено и экранировано."""
+    return html_escape(shorten_text(str(value or ''), _FORK_NAME_LIMIT))
+
+
+def _fork_referral_bonus_line(texts) -> str:
+    """Строка о бонусах за первое пополнение друга: что получит он и что получите вы (пусто, если бонусов нет)."""
+    parts = []
+    if settings.REFERRAL_FIRST_TOPUP_BONUS_KOPEKS > 0:
+        parts.append(
+            texts.FORK_REFERRAL_BONUS_FRIEND.format(
+                bonus=texts.format_price(settings.REFERRAL_FIRST_TOPUP_BONUS_KOPEKS)
+            )
+        )
+    if settings.REFERRAL_INVITER_BONUS_KOPEKS > 0:
+        parts.append(
+            texts.FORK_REFERRAL_BONUS_INVITER.format(bonus=texts.format_price(settings.REFERRAL_INVITER_BONUS_KOPEKS))
+        )
+    if not parts:
+        return ''
+    return texts.FORK_REFERRAL_BONUS.format(
+        minimum=texts.format_price(settings.REFERRAL_MINIMUM_TOPUP_KOPEKS), parts=', '.join(parts)
+    )
+
+
+def _fork_referral_main_text(texts, db_user: User, summary: dict, bot_link: str, cabinet_link: str | None) -> str:
+    """Главный экран под темой: заголовок, бонусы, сколько пригласили и заработали, ссылки.
+
+    Блоки через пустую строку, на экране не больше пяти анимированных эмодзи (подпись к логотипу ≤ 1024 знаков):
+    ссылка на кабинет и лимит комиссии идут без иконки. Только для схемы «legacy»: схема уровней
+    рисуется кодом апстрима.
+    """
+    language = db_user.language
+    percent = get_effective_referral_commission_percent(db_user)
+    blocks = [texts.FORK_REFERRAL_TITLE.format(percent=percent) if percent > 0 else texts.FORK_REFERRAL_TITLE_PLAIN]
+
+    bonus_line = _fork_referral_bonus_line(texts)
+    if bonus_line:
+        blocks.append(bonus_line)
+    if percent > 0 and settings.REFERRAL_MAX_COMMISSION_PAYMENTS > 0:
+        blocks.append(
+            texts.FORK_REFERRAL_COMMISSION_LIMIT.format(max_payments=settings.REFERRAL_MAX_COMMISSION_PAYMENTS)
+        )
+
+    blocks.append(
+        '\n'.join(
+            [
+                texts.FORK_REFERRAL_STATS.format(
+                    invited=summary['invited_count'], paid=summary['paid_referrals_count']
+                ),
+                texts.FORK_REFERRAL_EARNED.format(
+                    total=format_reward_total(
+                        summary['total_earned_kopeks'], summary.get('total_earned_days', 0), language
+                    ),
+                    month=format_reward_total(
+                        summary['month_earned_kopeks'], summary.get('month_earned_days', 0), language
+                    ),
+                ),
+            ]
+        )
+    )
+    blocks.append(texts.FORK_REFERRAL_LINK_BOT.format(link=html_escape(bot_link)))
+    if cabinet_link:
+        blocks.append(texts.FORK_REFERRAL_LINK_CABINET.format(link=html_escape(cabinet_link)))
+    return '\n\n'.join(blocks)
+
+
+def _fork_referral_list_text(texts, db_user: User, referrals_data: dict, page: int) -> str:
+    """Страница списка рефералов под темой: по строке на человека, номер страницы — внизу."""
+    items = []
+    for referral in referrals_data['referrals']:
+        note = texts.FORK_REFERRAL_LIST_INACTIVE if referral['status'] != 'active' else ''
+        if referral['topups_count'] > 0 or referral['total_earned_kopeks'] > 0 or referral.get('days_earned', 0) > 0:
+            items.append(
+                texts.FORK_REFERRAL_LIST_ITEM.format(
+                    name=_fork_name(referral['full_name']),
+                    earned=format_reward_total(
+                        referral['total_earned_kopeks'], referral.get('days_earned', 0), db_user.language
+                    ),
+                    count=referral['topups_count'],
+                    note=note,
+                )
+            )
+        else:
+            items.append(texts.FORK_REFERRAL_LIST_ITEM_NEW.format(name=_fork_name(referral['full_name']), note=note))
+    blocks = [texts.FORK_REFERRAL_LIST_TITLE, '\n'.join(items)]
+    if referrals_data['total_pages'] > 1:
+        blocks.append(
+            texts.FORK_REFERRAL_LIST_PAGE.format(
+                current=referrals_data['current_page'], total=referrals_data['total_pages']
+            )
+        )
+    return '\n\n'.join(blocks)
+
+
+def _fork_referral_analytics_text(texts, db_user: User, analytics: dict) -> str:
+    """Аналитика под темой: доходы по периодам и лучшие рефералы."""
+    earnings = analytics['earnings_by_period']
+    days = analytics.get('days_by_period') or {}
+    periods = [
+        template.format(amount=format_reward_total(earnings[period], days.get(period, 0), db_user.language))
+        for period, template in (
+            ('today', texts.FORK_REFERRAL_AN_TODAY),
+            ('week', texts.FORK_REFERRAL_AN_WEEK),
+            ('month', texts.FORK_REFERRAL_AN_MONTH),
+            ('quarter', texts.FORK_REFERRAL_AN_QUARTER),
+        )
+    ]
+    blocks = [texts.FORK_REFERRAL_AN_TITLE, '\n'.join(periods)]
+    if analytics['top_referrals']:
+        top = [texts.FORK_REFERRAL_AN_TOP]
+        for entry in analytics['top_referrals']:
+            top.append(
+                texts.FORK_REFERRAL_AN_TOP_ITEM.format(
+                    name=_fork_name(entry['referral_name']),
+                    amount=format_reward_total(
+                        entry['total_earned_kopeks'], entry.get('total_earned_days', 0), db_user.language
+                    ),
+                )
+            )
+        blocks.append('\n'.join(top))
+    return '\n\n'.join(blocks)
+
+
 async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
     # Проверяем, включена ли реферальная программа
     if not settings.is_referral_program_enabled():
@@ -71,6 +202,15 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
     bot_username = (await callback.bot.get_me()).username
     bot_referral_link = settings.get_bot_referral_link(db_user.referral_code, bot_username)
     cabinet_referral_link = settings.get_cabinet_referral_link(db_user.referral_code)
+
+    if settings.PREMIUM_THEME_ENABLED and not settings.is_referral_levels_scheme():
+        await edit_or_answer_photo(
+            callback,
+            _fork_referral_main_text(texts, db_user, summary, bot_referral_link, cabinet_referral_link),
+            get_referral_keyboard(db_user.language),
+        )
+        await callback.answer()
+        return
 
     referral_text = (
         texts.t('REFERRAL_PROGRAM_TITLE', '👥 <b>Реферальная программа</b>')
@@ -382,17 +522,21 @@ async def show_referral_qr(
         inline_keyboard=[[types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_referrals')]]
     )
 
+    # Под темой ссылки лежат в <code>, поэтому экранируются; без темы — как у апстрима.
+    def link_value(link: str) -> str:
+        return html_escape(link) if settings.PREMIUM_THEME_ENABLED else link
+
     caption = texts.t(
         'REFERRAL_QR_BOT_LINK',
         '🤖 Ссылка на бота:\n{link}',
-    ).format(link=bot_referral_link)
+    ).format(link=link_value(bot_referral_link))
 
     cabinet_referral_link = settings.get_cabinet_referral_link(db_user.referral_code)
     if cabinet_referral_link:
         caption += '\n\n' + texts.t(
             'REFERRAL_QR_CABINET_LINK',
             '🌐 Ссылка на кабинет:\n{link}',
-        ).format(link=cabinet_referral_link)
+        ).format(link=link_value(cabinet_referral_link))
 
     try:
         await callback.message.edit_media(
@@ -408,25 +552,9 @@ async def show_referral_qr(
         )
 
 
-async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: User, db: AsyncSession, page: int = 1):
-    texts = get_texts(db_user.language)
-
-    referrals_data = await get_detailed_referral_list(db, db_user.id, limit=10, offset=(page - 1) * 10)
-
-    if not referrals_data['referrals']:
-        await edit_or_answer_photo(
-            callback,
-            texts.t(
-                'REFERRAL_LIST_EMPTY',
-                '📋 У вас пока нет рефералов.\n\nПоделитесь своей реферальной ссылкой, чтобы начать зарабатывать!',
-            ),
-            types.InlineKeyboardMarkup(
-                inline_keyboard=[[types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_referrals')]]
-            ),
-            parse_mode=None,
-        )
-        await callback.answer()
-        return
+def _referral_list_text(texts, db_user: User, referrals_data: dict, page: int) -> str:
+    if settings.PREMIUM_THEME_ENABLED:
+        return _fork_referral_list_text(texts, db_user, referrals_data, page)
 
     text = (
         texts.t(
@@ -496,6 +624,48 @@ async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: Us
 
         text += '\n'
 
+    return text
+
+
+async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: User, db: AsyncSession, page: int = 1):
+    texts = get_texts(db_user.language)
+
+    referrals_data = await get_detailed_referral_list(
+        db, db_user.id, limit=_REFERRALS_PER_PAGE, offset=(page - 1) * _REFERRALS_PER_PAGE
+    )
+
+    if not referrals_data['referrals']:
+        empty_keyboard = [[types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_referrals')]]
+        if settings.PREMIUM_THEME_ENABLED:
+            # Пустой список — самый подходящий момент позвать друга: главное действие здесь одно.
+            empty_keyboard.insert(
+                0,
+                [
+                    types.InlineKeyboardButton(
+                        text=texts.t('CREATE_INVITE_BUTTON', '📝 Создать приглашение'),
+                        callback_data='referral_create_invite',
+                        style='success',
+                    )
+                ],
+            )
+        await edit_or_answer_photo(
+            callback,
+            fork_text(
+                texts,
+                'FORK_REFERRAL_LIST_EMPTY',
+                texts.t(
+                    'REFERRAL_LIST_EMPTY',
+                    '📋 У вас пока нет рефералов.\n\nПоделитесь своей реферальной ссылкой, чтобы начать зарабатывать!',
+                ),
+            ),
+            types.InlineKeyboardMarkup(inline_keyboard=empty_keyboard),
+            parse_mode=None,
+        )
+        await callback.answer()
+        return
+
+    text = _referral_list_text(texts, db_user, referrals_data, page)
+
     keyboard = []
     nav_buttons = []
 
@@ -526,10 +696,9 @@ async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: Us
     await callback.answer()
 
 
-async def show_referral_analytics(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
-    texts = get_texts(db_user.language)
-
-    analytics = await get_referral_analytics(db, db_user.id)
+def _referral_analytics_text(texts, db_user: User, analytics: dict) -> str:
+    if settings.PREMIUM_THEME_ENABLED:
+        return _fork_referral_analytics_text(texts, db_user, analytics)
 
     text = texts.t('REFERRAL_ANALYTICS_TITLE', '📊 <b>Аналитика рефералов</b>') + '\n\n'
 
@@ -623,6 +792,16 @@ async def show_referral_analytics(callback: types.CallbackQuery, db_user: User, 
         '📈 Продолжайте развивать свою реферальную сеть!',
     )
 
+    return text
+
+
+async def show_referral_analytics(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
+    texts = get_texts(db_user.language)
+
+    analytics = await get_referral_analytics(db, db_user.id)
+
+    text = _referral_analytics_text(texts, db_user, analytics)
+
     await edit_or_answer_photo(
         callback,
         text,
@@ -710,7 +889,7 @@ async def create_invite_message(callback: types.CallbackQuery, db_user: User, db
                 'Нажмите на текст ниже, чтобы скопировать:',
             )
             + '\n\n'
-            f'<blockquote>{invite_html}</blockquote>'
+            + f'<blockquote>{invite_html}</blockquote>'
         ),
         keyboard,
     )

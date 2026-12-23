@@ -28,6 +28,7 @@ from app.database.crud.user import (
 )
 from app.database.crud.user_message import get_random_active_message
 from app.database.models import GuestPurchase, PinnedMessage, SubscriptionStatus, User, UserStatus
+from app.handlers.gift_activation import gift_activated_text
 from app.keyboards.inline import (
     get_back_keyboard,
     get_language_selection_keyboard,
@@ -36,6 +37,7 @@ from app.keyboards.inline import (
     get_privacy_policy_keyboard,
     get_rules_keyboard,
 )
+from app.localization.fork_text import fork_text
 from app.localization.loader import DEFAULT_LANGUAGE
 from app.localization.texts import get_default_rules, get_privacy_policy, get_rules, get_texts
 from app.middlewares.channel_checker import (
@@ -357,7 +359,7 @@ async def send_menu_with_media(
 
     Сбой отправки видео не должен лишать пользователя меню: падаем на фото/текст.
     """
-    from app.utils.message_patch import _cache_logo_file_id, caption_exceeds_telegram_limit, get_logo_media
+    from app.utils.message_patch import caption_exceeds_telegram_limit, send_logo
 
     caption_fits = not caption_exceeds_telegram_limit(text)
 
@@ -382,14 +384,14 @@ async def send_menu_with_media(
                 )
 
     if settings.ENABLE_LOGO_MODE and caption_fits:
-        _result = await bot.send_photo(
+        await send_logo(
+            bot.send_animation,
+            bot.send_photo,
             chat_id=chat_id,
-            photo=get_logo_media(),
             caption=text,
             reply_markup=keyboard,
             parse_mode='HTML',
         )
-        _cache_logo_file_id(_result)
         return
 
     await bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode='HTML')
@@ -483,13 +485,7 @@ async def _activate_pending_gift_after_registration(
 
         tariff_name = html.escape(gift_purchase.tariff.name) if gift_purchase.tariff else ''
         await answer_func(
-            texts.t(
-                'GIFT_ACTIVATION_SUCCESS_TEXT',
-                '🎁 <b>Подарок активирован!</b>\n{tariff_name} — {period_days} дн.\n\nВаша подписка обновлена.',
-            ).format(
-                tariff_name=tariff_name,
-                period_days=gift_purchase.period_days,
-            ),
+            gift_activated_text(texts, tariff_name, gift_purchase.period_days, callback_variant=False),
             parse_mode=ParseMode.HTML,
         )
     except Exception:
@@ -1131,7 +1127,10 @@ async def handle_potential_referral_code(message: types.Message, state: FSMConte
 
 
 def _get_language_prompt_text() -> str:
-    return '🌐 Выберите язык / Choose your language:'
+    # Язык пользователя ещё не выбран — подпись двуязычная; под темой форка — в её стиле.
+    return fork_text(
+        get_texts(DEFAULT_LANGUAGE), 'FORK_LANGUAGE_PROMPT_BILINGUAL', '🌐 Выберите язык / Choose your language:'
+    )
 
 
 async def _prompt_language_selection(message: types.Message, state: FSMContext) -> None:
@@ -1142,6 +1141,35 @@ async def _prompt_language_selection(message: types.Message, state: FSMContext) 
         _get_language_prompt_text(),
         reply_markup=get_language_selection_keyboard(),
     )
+
+
+async def _resolve_new_user_language(message: types.Message, state: FSMContext) -> bool:
+    """Язык нового пользователя. False — показан экран выбора языка, регистрация ждёт ответа."""
+    data = await state.get_data() or {}
+    if data.get('language'):
+        return True
+
+    auto_language = None
+    if settings.LANGUAGE_AUTO_DETECT:
+        from app.utils.fork_onboarding import resolve_auto_language
+
+        auto_language = resolve_auto_language(
+            getattr(message.from_user, 'language_code', None), settings.get_available_languages()
+        )
+
+    if not auto_language and settings.is_language_selection_enabled():
+        await _prompt_language_selection(message, state)
+        return False
+
+    default_language = (
+        (settings.DEFAULT_LANGUAGE or DEFAULT_LANGUAGE)
+        if isinstance(settings.DEFAULT_LANGUAGE, str)
+        else DEFAULT_LANGUAGE
+    )
+    data['language'] = auto_language or default_language.split('-')[0].lower()
+    await state.set_data(data)
+    logger.info('🌐 LANGUAGE: язык нового пользователя', language=data['language'], auto=bool(auto_language))
+    return True
 
 
 async def _continue_registration_after_language(
@@ -1205,6 +1233,96 @@ async def _continue_registration_after_language(
         return
     await state.set_state(RegistrationStates.waiting_for_rules_accept)
     logger.info('📋 LANGUAGE: Правила отправлены после выбора языка')
+
+
+async def _prepare_deleted_user_for_reregistration(db: AsyncSession, user, from_user: types.User) -> None:
+    """Готовит удалённого пользователя к повторной регистрации.
+
+    Баланс и транзакции не трогаем: в DELETED пользователя переводит и автоудаление
+    неактивных, а это не отказ от денег.
+    """
+    try:
+        from sqlalchemy import delete, update as sa_update
+
+        from app.database.models import PromoCodeUse, ReferralEarning, SubscriptionServer
+
+        user_subs = getattr(user, 'subscriptions', None) or []
+        for sub in user_subs:
+            await decrement_subscription_server_counts(db, sub)
+            await db.execute(delete(SubscriptionServer).where(SubscriptionServer.subscription_id == sub.id))
+            logger.info('Deleted SubscriptionServer records', subscription_id=sub.id)
+
+        for sub in user_subs:
+            await db.delete(sub)
+            logger.info('Deleted user subscription', subscription_id=sub.id)
+
+        await db.execute(delete(PromoCodeUse).where(PromoCodeUse.user_id == user.id))
+
+        await db.execute(
+            sa_update(ReferralEarning).where(ReferralEarning.user_id == user.id).values(referral_transaction_id=None)
+        )
+        await db.execute(
+            sa_update(ReferralEarning)
+            .where(ReferralEarning.referral_id == user.id)
+            .values(referral_transaction_id=None)
+        )
+        await db.execute(delete(ReferralEarning).where(ReferralEarning.user_id == user.id))
+        await db.execute(delete(ReferralEarning).where(ReferralEarning.referral_id == user.id))
+
+        if user.balance_kopeks > 0:
+            logger.info(
+                'DELETED-восстановление: баланс сохранён',
+                telegram_id=user.telegram_id,
+                balance_kopeks=user.balance_kopeks,
+            )
+
+        # Keep status=DELETED so complete_registration properly handles
+        # referral assignment and status change (not the "already active" branch)
+        user.remnawave_id = None
+        user.has_had_paid_subscription = False
+        user.referred_by_id = None
+
+        user.username = from_user.username
+        user.first_name = from_user.first_name
+        user.last_name = from_user.last_name
+        user.updated_at = datetime.now(UTC)
+        user.last_activity = datetime.now(UTC)
+
+        from app.utils.user_utils import generate_unique_referral_code
+
+        user.referral_code = await generate_unique_referral_code(db, user.telegram_id)
+
+        await db.commit()
+
+        logger.info('✅ Пользователь подготовлен к восстановлению', telegram_id=user.telegram_id)
+
+    except Exception as e:
+        logger.error('❌ Ошибка подготовки к восстановлению', error=e)
+        await db.rollback()
+
+
+def _reactivate_deleted_user(user, from_user: types.User, language: str, referrer_id: int | None) -> None:
+    """Возвращает удалённого пользователя в ACTIVE, баланс сохраняется."""
+    # Prevent self-referral when partner re-registers via own campaign link
+    safe_referrer_id = referrer_id if referrer_id != user.id else None
+
+    if user.balance_kopeks > 0:
+        logger.info(
+            'DELETED-восстановление: баланс сохранён',
+            telegram_id=user.telegram_id,
+            balance_kopeks=user.balance_kopeks,
+        )
+
+    user.username = from_user.username
+    user.first_name = from_user.first_name
+    user.last_name = from_user.last_name
+    user.language = language
+    user.referred_by_id = safe_referrer_id
+    user.status = UserStatus.ACTIVE.value
+    user.has_had_paid_subscription = False
+
+    user.updated_at = datetime.now(UTC)
+    user.last_activity = datetime.now(UTC)
 
 
 async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession, db_user=None):
@@ -1390,6 +1508,23 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
             return
         # Unregistered → fall through to normal /start (contests need a subscription anyway).
         start_parameter = None
+
+    # Ссылка «правила сервиса» из приветствия форка (PREMIUM_THEME_ENABLED): правила
+    # показываются и новичку, и зарегистрированному, регистрация не запускается.
+    if start_parameter == 'rules' and settings.PREMIUM_THEME_ENABLED:
+        from app.utils import fork_onboarding
+
+        user = db_user or await get_user_by_telegram_id(db, message.from_user.id)
+        registered = bool(user and user.status != UserStatus.DELETED.value)
+        language = (
+            (user.language if registered else None)
+            or fork_onboarding.resolve_auto_language(
+                getattr(message.from_user, 'language_code', None), settings.get_available_languages()
+            )
+            or settings.DEFAULT_LANGUAGE
+        )
+        await fork_onboarding.send_rules_screen(message, db, language, with_menu_button=registered)
+        return
 
     # Диплинк «активировать триал» из rich-меню: /start trial.
     # Зарегистрированному юзеру бесплатный триал выдаётся ниже
@@ -1665,128 +1800,12 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
 
     if user and user.status == UserStatus.DELETED.value:
         logger.info('🔄 Удаленный пользователь начинает повторную регистрацию', telegram_id=user.telegram_id)
-
-        try:
-            from sqlalchemy import delete, update as sa_update
-
-            from app.database.models import (
-                AnorePayment,
-                CloudPaymentsPayment,
-                CryptoBotPayment,
-                FreekassaPayment,
-                HeleketPayment,
-                KassaAiPayment,
-                MulenPayPayment,
-                Pal24Payment,
-                PayHotPayment,
-                PlategaPayment,
-                PromoCodeUse,
-                ReferralEarning,
-                SubscriptionServer,
-                Transaction,
-                WataPayment,
-                YooKassaPayment,
-            )
-
-            user_subs = getattr(user, 'subscriptions', None) or []
-            for sub in user_subs:
-                await decrement_subscription_server_counts(db, sub)
-                await db.execute(delete(SubscriptionServer).where(SubscriptionServer.subscription_id == sub.id))
-                logger.info('Deleted SubscriptionServer records', subscription_id=sub.id)
-
-            for sub in user_subs:
-                await db.delete(sub)
-                logger.info('Deleted user subscription', subscription_id=sub.id)
-
-            await db.execute(delete(PromoCodeUse).where(PromoCodeUse.user_id == user.id))
-
-            await db.execute(
-                sa_update(ReferralEarning)
-                .where(ReferralEarning.user_id == user.id)
-                .values(referral_transaction_id=None)
-            )
-            await db.execute(
-                sa_update(ReferralEarning)
-                .where(ReferralEarning.referral_id == user.id)
-                .values(referral_transaction_id=None)
-            )
-            await db.execute(delete(ReferralEarning).where(ReferralEarning.user_id == user.id))
-            await db.execute(delete(ReferralEarning).where(ReferralEarning.referral_id == user.id))
-
-            # Обнуляем transaction_id во всех таблицах платежей перед удалением транзакций
-            payment_models = [
-                YooKassaPayment,
-                CryptoBotPayment,
-                HeleketPayment,
-                MulenPayPayment,
-                Pal24Payment,
-                PayHotPayment,
-                AnorePayment,
-                WataPayment,
-                PlategaPayment,
-                CloudPaymentsPayment,
-                FreekassaPayment,
-                KassaAiPayment,
-            ]
-            for payment_model in payment_models:
-                await db.execute(
-                    sa_update(payment_model).where(payment_model.user_id == user.id).values(transaction_id=None)
-                )
-
-            await db.execute(delete(Transaction).where(Transaction.user_id == user.id))
-
-            if user.balance_kopeks > 0:
-                logger.warning(
-                    '⚠️ DELETED-восстановление: обнуляем ненулевой баланс',
-                    telegram_id=user.telegram_id,
-                    balance_kopeks=user.balance_kopeks,
-                )
-
-            # Keep status=DELETED so complete_registration properly handles
-            # referral assignment and status change (not the "already active" branch)
-            user.balance_kopeks = 0
-            user.remnawave_id = None
-            user.has_had_paid_subscription = False
-            user.referred_by_id = None
-
-            user.username = message.from_user.username
-            user.first_name = message.from_user.first_name
-            user.last_name = message.from_user.last_name
-            user.updated_at = datetime.now(UTC)
-            user.last_activity = datetime.now(UTC)
-
-            from app.utils.user_utils import generate_unique_referral_code
-
-            user.referral_code = await generate_unique_referral_code(db, user.telegram_id)
-
-            await db.commit()
-
-            logger.info('✅ Пользователь подготовлен к восстановлению', telegram_id=user.telegram_id)
-
-        except Exception as e:
-            logger.error('❌ Ошибка подготовки к восстановлению', error=e)
-            await db.rollback()
+        await _prepare_deleted_user_for_reregistration(db, user, message.from_user)
     else:
         logger.info('🆕 Новый пользователь, начинаем регистрацию')
 
-    data = await state.get_data() or {}
-    if not data.get('language'):
-        if settings.is_language_selection_enabled():
-            await _prompt_language_selection(message, state)
-            return
-
-        default_language = (
-            (settings.DEFAULT_LANGUAGE or DEFAULT_LANGUAGE)
-            if isinstance(settings.DEFAULT_LANGUAGE, str)
-            else DEFAULT_LANGUAGE
-        )
-        normalized_default = default_language.split('-')[0].lower()
-        data['language'] = normalized_default
-        await state.set_data(data)
-        logger.info(
-            '🌐 LANGUAGE: выбор языка отключен, устанавливаем язык по умолчанию',
-            normalized_default=normalized_default,
-        )
+    if not await _resolve_new_user_language(message, state):
+        return
 
     await _continue_registration_after_language(
         message=message,
@@ -2276,6 +2295,32 @@ async def process_referral_code_skip(callback: types.CallbackQuery, state: FSMCo
     await complete_registration_from_callback(callback, state, db)
 
 
+async def _welcome_offer(db: AsyncSession, user, tg_user) -> tuple[str | None, types.InlineKeyboardMarkup | None]:
+    """Текст и клавиатура приветствия. С темой форка — экран форка (тексты в коде),
+    иначе — текст из таблицы welcome_texts с клавиатурой по умолчанию (None)."""
+    if settings.PREMIUM_THEME_ENABLED:
+        from app.utils.fork_onboarding import build_welcome_screen
+
+        try:
+            return build_welcome_screen(user, tg_user)
+        except Exception:
+            # Приветствие из таблицы лучше, чем регистрация, оборванная на последнем шаге.
+            logger.error('Не удалось собрать приветствие форка, берём текст из БД', exc_info=True)
+
+    from app.database.crud.welcome_text import get_welcome_text_for_user
+
+    return await get_welcome_text_for_user(db, tg_user), None
+
+
+def _welcome_send_kwargs(fork_keyboard: types.InlineKeyboardMarkup | None) -> dict[str, Any]:
+    """Доп. аргументы отправки приветствия. В тексте форка ссылка на правила —
+    без превью-карточки под сообщением. Для приветствия из БД ничего не передаём:
+    явный None перебил бы умолчание бота."""
+    if fork_keyboard is None:
+        return {}
+    return {'link_preview_options': types.LinkPreviewOptions(is_disabled=True)}
+
+
 async def complete_registration_from_callback(callback: types.CallbackQuery, state: FSMContext, db: AsyncSession):
     logger.info('🎯 COMPLETE: Завершение регистрации для пользователя', from_user_id=callback.from_user.id)
 
@@ -2371,32 +2416,12 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=callback.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link
-        safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
-
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=callback.message.answer, texts=texts
         ):
             return
 
-        if existing_user.balance_kopeks > 0:
-            logger.warning(
-                '⚠️ DELETED-восстановление: обнуляем ненулевой баланс',
-                telegram_id=existing_user.telegram_id,
-                balance_kopeks=existing_user.balance_kopeks,
-            )
-
-        existing_user.username = callback.from_user.username
-        existing_user.first_name = callback.from_user.first_name
-        existing_user.last_name = callback.from_user.last_name
-        existing_user.language = language
-        existing_user.referred_by_id = safe_referrer_id
-        existing_user.status = UserStatus.ACTIVE.value
-        existing_user.balance_kopeks = 0
-        existing_user.has_had_paid_subscription = False
-
-        existing_user.updated_at = datetime.now(UTC)
-        existing_user.last_activity = datetime.now(UTC)
+        _reactivate_deleted_user(existing_user, callback.from_user, language, referrer_id)
 
         await db.commit()
         await db.refresh(existing_user, ['subscriptions'])
@@ -2544,9 +2569,8 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
         except Exception as e:
             logger.error('Ошибка отправки сообщения о бонусе кампании', error=e)
 
-    from app.database.crud.welcome_text import get_welcome_text_for_user
-
-    offer_text = await get_welcome_text_for_user(db, callback.from_user)
+    offer_text, fork_keyboard = await _welcome_offer(db, user, callback.from_user)
+    welcome_kwargs = _welcome_send_kwargs(fork_keyboard)
     pinned_message = await get_active_pinned_message(db)
 
     if offer_text:
@@ -2555,8 +2579,9 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
                 await _send_pinned_message(callback.bot, db, user, pinned_message)
             await callback.message.answer(
                 offer_text,
-                reply_markup=get_post_registration_keyboard(user.language),
+                reply_markup=fork_keyboard or get_post_registration_keyboard(user.language),
                 parse_mode='HTML',
+                **welcome_kwargs,
             )
             logger.info('✅ Приветственное сообщение отправлено пользователю', telegram_id=user.telegram_id)
             if pinned_message and not pinned_message.send_before_menu:
@@ -2567,8 +2592,9 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
                 try:
                     await callback.message.answer(
                         offer_text,
-                        reply_markup=get_post_registration_keyboard(user.language),
+                        reply_markup=fork_keyboard or get_post_registration_keyboard(user.language),
                         parse_mode=None,
+                        **welcome_kwargs,
                     )
                     if pinned_message and not pinned_message.send_before_menu:
                         await _send_pinned_message(callback.bot, db, user, pinned_message)
@@ -2729,32 +2755,12 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=message.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link
-        safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
-
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=message.answer, texts=texts
         ):
             return
 
-        if existing_user.balance_kopeks > 0:
-            logger.warning(
-                '⚠️ DELETED-восстановление: обнуляем ненулевой баланс',
-                telegram_id=existing_user.telegram_id,
-                balance_kopeks=existing_user.balance_kopeks,
-            )
-
-        existing_user.username = message.from_user.username
-        existing_user.first_name = message.from_user.first_name
-        existing_user.last_name = message.from_user.last_name
-        existing_user.language = language
-        existing_user.referred_by_id = safe_referrer_id
-        existing_user.status = UserStatus.ACTIVE.value
-        existing_user.balance_kopeks = 0
-        existing_user.has_had_paid_subscription = False
-
-        existing_user.updated_at = datetime.now(UTC)
-        existing_user.last_activity = datetime.now(UTC)
+        _reactivate_deleted_user(existing_user, message.from_user, language, referrer_id)
 
         await db.commit()
         await db.refresh(existing_user, ['subscriptions'])
@@ -2931,9 +2937,8 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
         except Exception as e:
             logger.error('Ошибка отправки сообщения о бонусе кампании', error=e)
 
-    from app.database.crud.welcome_text import get_welcome_text_for_user
-
-    offer_text = await get_welcome_text_for_user(db, message.from_user)
+    offer_text, fork_keyboard = await _welcome_offer(db, user, message.from_user)
+    welcome_kwargs = _welcome_send_kwargs(fork_keyboard)
     pinned_message = await get_active_pinned_message(db)
 
     if offer_text:
@@ -2941,7 +2946,9 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
             # Если у пользователя уже есть подписка (например, от промокода), не предлагаем триал
             _subs = getattr(user, 'subscriptions', None) or []
             user_has_subscription = any(s.is_active for s in _subs)
-            if user_has_subscription:
+            if fork_keyboard is not None:
+                keyboard = fork_keyboard
+            elif user_has_subscription:
                 keyboard = get_back_keyboard(user.language, callback_data='back_to_menu')
             else:
                 keyboard = get_post_registration_keyboard(user.language)
@@ -2952,6 +2959,7 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
                 offer_text,
                 reply_markup=keyboard,
                 parse_mode='HTML',
+                **welcome_kwargs,
             )
             logger.info('✅ Приветственное сообщение отправлено пользователю', telegram_id=user.telegram_id)
             if pinned_message and not pinned_message.send_before_menu:
@@ -2964,6 +2972,7 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
                         offer_text,
                         reply_markup=keyboard,
                         parse_mode=None,
+                        **welcome_kwargs,
                     )
                     if pinned_message and not pinned_message.send_before_menu:
                         await _send_pinned_message(message.bot, db, user, pinned_message)
@@ -3090,7 +3099,7 @@ async def get_main_menu_text_simple(user_name, texts, db: AsyncSession):
 async def required_sub_channel_check(
     query: types.CallbackQuery, bot: Bot, state: FSMContext, db: AsyncSession, db_user=None
 ):
-    from app.utils.message_patch import _cache_logo_file_id, caption_exceeds_telegram_limit, get_logo_media
+    from app.utils.message_patch import caption_exceeds_telegram_limit, send_logo
 
     language = DEFAULT_LANGUAGE
     texts = get_texts(language)
@@ -3320,13 +3329,13 @@ async def required_sub_channel_check(
                 rules_text = await _rules_for_telegram(language)
 
                 if settings.ENABLE_LOGO_MODE and not caption_exceeds_telegram_limit(rules_text):
-                    _result = await bot.send_photo(
+                    await send_logo(
+                        bot.send_animation,
+                        bot.send_photo,
                         chat_id=query.from_user.id,
-                        photo=get_logo_media(),
                         caption=rules_text,
                         reply_markup=get_rules_keyboard(language),
                     )
-                    _cache_logo_file_id(_result)
                 else:
                     await send_long_text(
                         bot,
