@@ -140,6 +140,8 @@ _ADMIN_CRM_EVENTS: dict[str, str] = {
     'crm.infra_billing_node_payment_overdue_7_days': '🚨 Просрочка оплаты ноды: 7 дней',
 }
 
+_BILLING_LOOKUP_TIMEOUT = 10.0
+
 _ADMIN_ERROR_EVENTS: dict[str, str] = {
     'errors.bandwidth_usage_threshold_reached_max_notifications': '⚠️ Достигнут лимит уведомлений о трафике',
 }
@@ -204,6 +206,9 @@ class RemnaWaveWebhookService:
         # но паттерн с set — канонический.
         self._node_event_buffer: dict[str, list[dict]] = {}
         self._node_event_overflow: dict[str, int] = {}
+        # Последнее событие ноды в текущем окне: по нему flush отличает короткий
+        # обрыв (lost → restored) от ноды, которая так и осталась лежать.
+        self._node_event_last_state: dict[tuple[str, str], str] = {}
         self._node_event_flush_task: asyncio.Task[None] | None = None
         self._node_event_pending_tasks: set[asyncio.Task[None]] = set()
         self._node_event_lock = asyncio.Lock()
@@ -558,7 +563,10 @@ class RemnaWaveWebhookService:
                     lines.append(f'Статус: <code>{user_status}</code>')
 
         try:
-            await self._admin_service.send_webhook_notification('\n'.join(lines))
+            if reply_markup is None:
+                await self._admin_service.send_webhook_notification('\n'.join(lines))
+            else:
+                await self._admin_service.send_webhook_notification('\n'.join(lines), reply_markup=reply_markup)
             return True
         except Exception:
             logger.exception('Failed to send admin notification for event', event_name=event_name)
@@ -582,6 +590,7 @@ class RemnaWaveWebhookService:
                 self._node_event_overflow[event_name] = self._node_event_overflow.get(event_name, 0) + 1
             else:
                 bucket.append(data)
+                self._node_event_last_state[self._node_key(data)] = event_name
             if self._node_event_flush_task is None or self._node_event_flush_task.done():
                 task = asyncio.create_task(self._flush_node_events_after_delay())
                 self._node_event_flush_task = task
@@ -602,10 +611,13 @@ class RemnaWaveWebhookService:
         async with self._node_event_lock:
             buffer = self._node_event_buffer
             overflow = self._node_event_overflow
+            last_state = self._node_event_last_state
             self._node_event_buffer = {}
             self._node_event_overflow = {}
+            self._node_event_last_state = {}
             self._node_event_flush_task = None
 
+        buffer = self._drop_node_blips(buffer, last_state)
         for event_name, payloads in buffer.items():
             try:
                 await self._send_coalesced_node_notification(
@@ -617,6 +629,41 @@ class RemnaWaveWebhookService:
                     event_name=event_name,
                     count=len(payloads),
                 )
+
+    @staticmethod
+    def _node_key(data: dict) -> tuple[str, str]:
+        name = (data.get('name') or data.get('nodeName') or '').strip()
+        address = (data.get('address') or data.get('ip') or '').strip()
+        return name, address
+
+    def _drop_node_blips(
+        self,
+        buffer: dict[str, list[dict]],
+        last_state: dict[tuple[str, str], str],
+    ) -> dict[str, list[dict]]:
+        """Убрать из окна ноды, у которых были и lost, и restored.
+
+        Закончила окно восстановленной — короткий обрыв (например, перезапуск
+        ноды), не шлём ничего. Закончила лежащей — оставляем
+        только потерю.
+        """
+        lost_keys = {self._node_key(d) for d in buffer.get('node.connection_lost', [])}
+        restored_keys = {self._node_key(d) for d in buffer.get('node.connection_restored', [])}
+        flapped = lost_keys & restored_keys
+        if not flapped:
+            return buffer
+
+        blips = {key for key in flapped if last_state.get(key) == 'node.connection_restored'}
+        for name, address in sorted(blips):
+            logger.info('Node blip suppressed', node=name, address=address)
+
+        filtered: dict[str, list[dict]] = {}
+        for event_name, payloads in buffer.items():
+            drop = blips if event_name == 'node.connection_lost' else flapped
+            kept = [d for d in payloads if self._node_key(d) not in drop]
+            if kept:
+                filtered[event_name] = kept
+        return filtered
 
     async def _send_coalesced_node_notification(
         self,
@@ -635,9 +682,8 @@ class RemnaWaveWebhookService:
         seen: set[tuple[str, str]] = set()
         node_lines: list[str] = []
         for data in payloads:
-            name = (data.get('name') or data.get('nodeName') or '').strip()
-            address = (data.get('address') or data.get('ip') or '').strip()
-            key = (name, address)
+            key = self._node_key(data)
+            name, address = key
             if key in seen:
                 continue
             seen.add(key)
@@ -720,10 +766,13 @@ class RemnaWaveWebhookService:
         async with self._node_event_lock:
             buffer = self._node_event_buffer
             overflow = self._node_event_overflow
+            last_state = self._node_event_last_state
             self._node_event_buffer = {}
             self._node_event_overflow = {}
+            self._node_event_last_state = {}
             self._node_event_flush_task = None
 
+        buffer = self._drop_node_blips(buffer, last_state)
         if not buffer:
             return
 
@@ -1016,7 +1065,9 @@ class RemnaWaveWebhookService:
             return False
         return bool(re.match(r'^[a-zA-Z][a-zA-Z0-9+\-.]*://', value))
 
-    def _get_renew_keyboard(self, user: User, subscription_id: int | None = None) -> InlineKeyboardMarkup:
+    def _get_renew_keyboard(
+        self, user: User, subscription_id: int | None = None, *, subscription: Subscription | None = None
+    ) -> InlineKeyboardMarkup:
         texts = get_texts(user.language)
         button_text = texts.get('WEBHOOK_RENEW_BUTTON', 'Renew subscription')
         return InlineKeyboardMarkup(
@@ -1226,7 +1277,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_EXPIRED',
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1350,7 +1401,10 @@ class RemnaWaveWebhookService:
             await db.commit()
 
         await self._notify_user(
-            user, 'WEBHOOK_SUB_ENABLED', reply_markup=self._get_connect_keyboard(user), subscription=subscription
+            user,
+            'WEBHOOK_SUB_ENABLED',
+            reply_markup=self._get_connect_keyboard(user, subscription),
+            subscription=subscription,
         )
 
     async def _handle_user_limited(
@@ -1750,7 +1804,9 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_DELETED',
-            reply_markup=self._get_renew_keyboard(user, getattr(subscription, 'id', None) if subscription else None),
+            reply_markup=self._get_renew_keyboard(
+                user, getattr(subscription, 'id', None) if subscription else None, subscription=subscription
+            ),
             subscription=subscription,
         )
 
@@ -1788,7 +1844,10 @@ class RemnaWaveWebhookService:
         await db.commit()
 
         await self._notify_user(
-            user, 'WEBHOOK_SUB_REVOKED', reply_markup=self._get_connect_keyboard(user), subscription=subscription
+            user,
+            'WEBHOOK_SUB_REVOKED',
+            reply_markup=self._get_connect_keyboard(user, subscription),
+            subscription=subscription,
         )
 
     async def _handle_user_created(
@@ -1811,7 +1870,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_EXPIRES_72H',
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1824,7 +1883,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_EXPIRES_48H',
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1837,7 +1896,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_EXPIRES_24H',
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1850,7 +1909,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_SUB_EXPIRED_24H_AGO',
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1898,7 +1957,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             text_key,
-            reply_markup=self._get_renew_keyboard(user, subscription.id),
+            reply_markup=self._get_renew_keyboard(user, subscription.id, subscription=subscription),
             subscription=subscription,
         )
 
@@ -1960,7 +2019,7 @@ class RemnaWaveWebhookService:
         await self._notify_user(
             user,
             'WEBHOOK_USER_NOT_CONNECTED',
-            reply_markup=self._get_connect_keyboard(user),
+            reply_markup=self._get_connect_keyboard(user, subscription, with_help=True),
             format_kwargs=format_kwargs or None,
             subscription=subscription,
         )

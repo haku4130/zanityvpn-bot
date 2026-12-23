@@ -141,6 +141,9 @@ def _loaded_relationship(instance: object, name: str) -> Any:
 
 
 class AdminNotificationService:
+    _SEND_RETRY_ATTEMPTS = 3
+    _SEND_RETRY_BACKOFF_SECONDS = 1.0
+
     def __init__(self, bot: Bot):
         self.bot = bot
         self.chat_id = getattr(settings, 'ADMIN_NOTIFICATIONS_CHAT_ID', None)
@@ -167,6 +170,24 @@ class AdminNotificationService:
         for cat in NotificationCategory:
             key = f'ADMIN_NOTIFICATIONS_{cat.value.upper()}_ENABLED'
             self.category_enabled[cat] = getattr(settings, key, True)
+
+    async def _send_message_with_retry(self, bot: Bot, **message_kwargs: Any) -> None:
+        """Send Telegram message with retries for transient network timeouts."""
+        for attempt in range(1, self._SEND_RETRY_ATTEMPTS + 1):
+            try:
+                await bot.send_message(**message_kwargs)
+                return
+            except TelegramNetworkError:
+                if attempt >= self._SEND_RETRY_ATTEMPTS:
+                    raise
+                logger.warning(
+                    'Сетевая ошибка отправки уведомления, повторяем попытку',
+                    attempt=attempt,
+                    total_attempts=self._SEND_RETRY_ATTEMPTS,
+                    retry_in_seconds=self._SEND_RETRY_BACKOFF_SECONDS,
+                    chat_id=self.chat_id,
+                )
+                await asyncio.sleep(self._SEND_RETRY_BACKOFF_SECONDS * attempt)
 
     async def _notification_texts(self, db: AsyncSession | None = None) -> Texts:
         """Resolve the recipient locale once per event, never the affected user's locale."""
@@ -1655,6 +1676,10 @@ class AdminNotificationService:
                 return topic
         return self.topic_id
 
+    def resolve_topic_id(self, category: NotificationCategory | None = None) -> int | None:
+        """Публичный доступ к топику категории (для ответов вне send_* методов)."""
+        return self._resolve_topic_id(category)
+
     def resolve_recipient_role(self) -> str:
         """Определяет роль получателя уведомления по chat_id.
 
@@ -1753,7 +1778,7 @@ class AdminNotificationService:
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                await self.bot.send_message(**message_kwargs)
+                await self._send_message_with_retry(self.bot, **message_kwargs)
                 logger.info('Уведомление отправлено в чат', chat_id=self.chat_id, category=category)
                 return True
 
@@ -2038,7 +2063,9 @@ class AdminNotificationService:
             logger.error('Ошибка отправки уведомления о grace-доступе', error=error)
             return False
 
-    async def send_webhook_notification(self, text: str) -> bool:
+    async def send_webhook_notification(
+        self, text: str, reply_markup: types.InlineKeyboardMarkup | None = None
+    ) -> bool:
         """Send a generic webhook/infrastructure notification to admin chat.
 
         Used by RemnaWaveWebhookService for node, service, and CRM events.
@@ -2046,7 +2073,7 @@ class AdminNotificationService:
         """
         if not self._is_enabled():
             return False
-        return await self._send_message(text, category=NotificationCategory.INFRASTRUCTURE)
+        return await self._send_message(text, reply_markup=reply_markup, category=NotificationCategory.INFRASTRUCTURE)
 
     def _get_payment_method_display(self, payment_method: str | None, texts: Texts | None = None) -> str:
         # The no-context form is also persisted in historical subscription events.
@@ -3022,7 +3049,7 @@ class AdminNotificationService:
             if notification_topic_id:
                 message_kwargs['message_thread_id'] = notification_topic_id
 
-            await bot.send_message(**message_kwargs)
+            await self._send_message_with_retry(bot, **message_kwargs)
             logger.info(
                 'Уведомление о подозрительной активности отправлено в чат топик',
                 chat_id=self.chat_id,

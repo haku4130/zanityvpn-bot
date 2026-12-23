@@ -673,7 +673,7 @@ async def get_maskable_app_icon(
     return await _app_icon_response(size, maskable=True, db=db)
 
 
-@router.get('/bot-logo')
+@router.api_route('/bot-logo', methods=['GET', 'HEAD'])
 async def get_bot_logo():
     """
     Get the BOT's menu logo (settings.LOGO_FILE, e.g. vpn_logo.png).

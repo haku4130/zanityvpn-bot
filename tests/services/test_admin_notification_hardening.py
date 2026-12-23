@@ -375,6 +375,91 @@ async def test_enqueue_blocked_after_stop(
     assert webhook_service._node_event_flush_task is None
 
 
+# ---------------------------------------------------------------------------
+# Короткие обрывы: lost и restored одной ноды в одном окне
+# ---------------------------------------------------------------------------
+
+LOST = 'node.connection_lost'
+RESTORED = 'node.connection_restored'
+
+
+async def _run_window(service: RemnaWaveWebhookService, events: list[tuple[str, dict]]) -> list[str]:
+    """Прогоняет события через буфер с нулевым окном и возвращает отправленные тексты."""
+    sent: list[str] = []
+
+    async def capture_send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    service._admin_service.send_webhook_notification = AsyncMock(side_effect=capture_send)
+    service._NODE_EVENT_COALESCE_WINDOW_SECONDS = 0
+    for event_name, data in events:
+        await service._enqueue_node_event(event_name, data)
+    task = service._node_event_flush_task
+    assert task is not None
+    await task
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_blip_lost_then_restored_sends_nothing(webhook_service: RemnaWaveWebhookService) -> None:
+    node = {'name': 'NODE-1', 'address': 'node1.example.com'}
+
+    sent = await _run_window(webhook_service, [(LOST, node), (RESTORED, dict(node))])
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_lost_without_restore_is_still_sent(webhook_service: RemnaWaveWebhookService) -> None:
+    sent = await _run_window(webhook_service, [(LOST, {'name': 'NODE-1', 'address': 'node1.example.com'})])
+
+    assert len(sent) == 1
+    assert 'Потеряно' in sent[0]
+    assert 'NODE-1' in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_restored_then_lost_reports_only_lost(webhook_service: RemnaWaveWebhookService) -> None:
+    """Нода закончила окно лежащей: восстановление в середине не показываем, потерю — да."""
+    node = {'name': 'NODE-1', 'address': 'node1.example.com'}
+
+    sent = await _run_window(webhook_service, [(RESTORED, node), (LOST, dict(node))])
+
+    assert len(sent) == 1
+    assert 'Потеряно' in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_blip_suppression_is_per_node(webhook_service: RemnaWaveWebhookService) -> None:
+    blip = {'name': 'NODE-1', 'address': 'node1.example.com'}
+    down = {'name': 'NODE-2', 'address': '203.0.113.20'}
+
+    sent = await _run_window(webhook_service, [(LOST, blip), (LOST, down), (RESTORED, dict(blip))])
+
+    assert len(sent) == 1
+    assert 'NODE-2' in sent[0]
+    assert 'NODE-1' not in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_stop_drain_suppresses_blips(webhook_service: RemnaWaveWebhookService) -> None:
+    sent: list[str] = []
+
+    async def capture_send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    webhook_service._admin_service.send_webhook_notification = AsyncMock(side_effect=capture_send)
+    node = {'name': 'NODE-1', 'address': 'node1.example.com'}
+    await webhook_service._enqueue_node_event(LOST, node)
+    await webhook_service._enqueue_node_event(RESTORED, dict(node))
+
+    await webhook_service.stop()
+
+    assert sent == []
+
+
 @pytest.mark.asyncio
 async def test_send_message_logs_clamped_retry_after(
     admin_service: AdminNotificationService, monkeypatch: pytest.MonkeyPatch

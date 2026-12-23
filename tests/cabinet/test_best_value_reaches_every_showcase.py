@@ -189,7 +189,7 @@ def test_every_client_period_model_carries_the_best_value_flag():
     blind = sorted(
         name
         for name, fields in _period_models().items()
-        if name not in _ADMIN_ONLY_PERIOD_MODELS and 'is_highlighted' not in fields
+        if name not in _ADMIN_ONLY_PERIOD_MODELS | _SINGLE_PERIOD_ADDON_MODELS and 'is_highlighted' not in fields
     )
 
     assert not blind, (
@@ -202,7 +202,8 @@ def test_admin_only_exceptions_still_exist():
     """Список исключений не должен гнить: исчезнувшая модель прячет новую слепую."""
     known = set(_period_models())
 
-    assert known >= _ADMIN_ONLY_PERIOD_MODELS, sorted(_ADMIN_ONLY_PERIOD_MODELS - known)
+    exceptions = _ADMIN_ONLY_PERIOD_MODELS | _SINGLE_PERIOD_ADDON_MODELS
+    assert known >= exceptions, sorted(exceptions - known)
 
 
 def test_the_guard_actually_sees_the_showcases():

@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
-from app.localization.texts import get_texts
 from app.services.rollypay_service import rollypay_service
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.user_utils import format_referrer_info
@@ -467,21 +466,16 @@ class RollyPayPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки админ уведомления RollyPay', error=error)
 
+        success_message = None
+        success_keyboard = None
         if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
             try:
-                keyboard = await self.build_topup_success_keyboard(user)
-                await self.bot.send_message(
+                success_keyboard = await self.build_topup_success_keyboard(user)
+                success_message = await self.bot.send_message(
                     user.telegram_id,
-                    (
-                        get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
-                        .t(
-                            'PAYMENT_NOTICE_000',
-                            '✅ <b>Пополнение успешно!</b>\n\n💰 Сумма: {v0}\n💳 Способ: {v1}\n🆔 Транзакция: {v2}\n\nБаланс пополнен автоматически!',
-                        )
-                        .format(v0=settings.format_price(payment.amount_kopeks), v1=display_name, v2=transaction.id)
-                    ),
+                    _topup_success_text(user, payment, display_name, transaction),
                     parse_mode='HTML',
-                    reply_markup=keyboard,
+                    reply_markup=success_keyboard,
                 )
             except Exception as error:
                 logger.error('Ошибка отправки уведомления пользователю RollyPay', error=error)
@@ -506,6 +500,9 @@ class RollyPayPaymentMixin:
         metadata['balance_credited'] = True
         payment.metadata_json = metadata
         await db.commit()
+
+        # Автопокупка могла израсходовать корзину уже после того, как кнопки были отправлены.
+        await self.refresh_topup_success_keyboard(user, success_message, success_keyboard, db=db)
 
         logger.info(
             'Обработан RollyPay платеж',
