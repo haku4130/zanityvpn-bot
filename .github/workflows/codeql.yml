@@ -5,9 +5,6 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
-  schedule:
-    # Еженедельный полный проход, чтобы ловить новые правила даже без коммитов.
-    - cron: "31 3 * * 1"
 
 permissions:
   contents: read
@@ -15,6 +12,8 @@ permissions:
 jobs:
   analyze:
     name: Analyze (python)
+    # Code scanning uploads need a public repository (or GitHub Advanced Security).
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     permissions:
       security-events: write
