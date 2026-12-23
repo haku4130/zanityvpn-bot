@@ -13,7 +13,7 @@ from pathlib import Path
 from app.database.models import PaymentMethod
 
 
-README_PATH = Path(__file__).resolve().parents[1] / 'README.md'
+README_PATH = Path(__file__).resolve().parents[1] / 'docs' / 'UPSTREAM_README.md'
 
 # Не шлюзы: внутренний перевод с баланса и ручное начисление админом, а также
 # `platega_recurrent` — это не отдельный провайдер, а ключ отображения СБП-
