@@ -26,6 +26,7 @@ from app.services.contest_rotation_service import contest_rotation_service
 from app.services.daily_subscription_service import daily_subscription_service
 from app.services.dpichecker.service import dpichecker_service
 from app.services.grace_access_runtime import grace_access_runtime
+from app.services.infra_billing.autorecord_service import infra_billing_autorecord_service
 from app.services.log_rotation_service import log_rotation_service
 from app.services.maintenance_service import maintenance_service
 from app.services.monitoring_service import monitoring_service
@@ -489,6 +490,22 @@ async def main():
             except Exception as e:
                 stage.warning(f'Ошибка запуска ротации игр: {e}')
                 logger.error('❌ Ошибка запуска ротации игр', error=e)
+
+        async with timeline.stage(
+            'Автоучёт оплат',
+            '💳',
+            success_message='Автоучёт оплат запущен',
+        ) as stage:
+            try:
+                infra_billing_autorecord_service.set_bot(bot)
+                await infra_billing_autorecord_service.start()
+                if infra_billing_autorecord_service.is_running():
+                    stage.log('Автоучёт оплат запущен')
+                else:
+                    stage.skip('Автоучёт оплат выключен настройками')
+            except Exception as e:
+                stage.warning(f'Ошибка запуска автоучёта оплат: {e}')
+                logger.error('❌ Ошибка запуска автоучёта оплат', error=e)
 
         if settings.is_log_rotation_enabled():
             async with timeline.stage(
@@ -1103,6 +1120,12 @@ async def main():
             await contest_rotation_service.stop()
         except Exception as e:
             logger.error('Ошибка остановки ротации игр', error=e)
+
+        logger.info('ℹ️ Остановка автоучёта оплат...')
+        try:
+            await infra_billing_autorecord_service.stop()
+        except Exception as e:
+            logger.error('Ошибка остановки автоучёта оплат', error=e)
 
         if settings.is_log_rotation_enabled():
             logger.info('ℹ️ Остановка сервиса ротации логов...')

@@ -48,6 +48,7 @@ from app.services.grace_access_runtime import get_open_grace_subscription_ids, g
 from app.services.grace_access_service import GraceReason
 from app.services.notification_delivery_service import NotificationType, notification_delivery_service
 from app.services.panel_sync import WEBHOOK, panel_date_behind_paid_renewal, project_onto_subscription, read_panel_user
+from app.services.remnawave_service import remnawave_service
 from app.utils.miniapp_buttons import build_miniapp_or_callback_button, build_subscription_extend_button
 
 
@@ -562,6 +563,7 @@ class RemnaWaveWebhookService:
                 if user_status:
                     lines.append(f'Статус: <code>{user_status}</code>')
 
+        reply_markup = await self._infra_billing_paid_keyboard(event_name, data)
         try:
             if reply_markup is None:
                 await self._admin_service.send_webhook_notification('\n'.join(lines))
@@ -571,6 +573,42 @@ class RemnaWaveWebhookService:
         except Exception:
             logger.exception('Failed to send admin notification for event', event_name=event_name)
             return False
+
+    async def _infra_billing_paid_keyboard(self, event_name: str, data: dict) -> InlineKeyboardMarkup | None:
+        """Кнопка «Оплатил» под напоминанием; любой сбой поиска — сообщение уходит без кнопки."""
+        if event_name not in _ADMIN_CRM_EVENTS or not settings.INFRA_BILLING_AUTORECORD_ENABLED:
+            return None
+        node_name = str(data.get('nodeName') or '').strip()
+        provider_name = str(data.get('providerName') or '').strip()
+        if not node_name or not provider_name or not remnawave_service.is_configured:
+            return None
+        try:
+
+            async def _fetch():
+                async with remnawave_service.get_api_client() as api:
+                    return await api.get_infra_billing_nodes()
+
+            nodes = await asyncio.wait_for(_fetch(), timeout=_BILLING_LOOKUP_TIMEOUT)
+        except Exception as error:
+            logger.warning('Не удалось найти биллинг-ноду для кнопки «Оплатил»', error=repr(error))
+            return None
+
+        matches = [
+            n
+            for n in nodes
+            if (n.label or '').strip() == node_name and (n.provider_name or '').strip() == provider_name
+        ]
+        if len(matches) > 1:
+            try:
+                next_at = datetime.fromisoformat(str(data.get('nextBillingAt')).replace('Z', '+00:00'))
+            except ValueError:
+                return None
+            matches = [n for n in matches if n.next_billing_at == next_at]
+        if len(matches) != 1:
+            return None
+        node = matches[0]
+        callback = f'ibill:paid:{node.uuid}:{int(node.next_billing_at.timestamp())}'
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='✅ Оплатил', callback_data=callback)]])
 
     # ------------------------------------------------------------------
     # Node connection event coalescing

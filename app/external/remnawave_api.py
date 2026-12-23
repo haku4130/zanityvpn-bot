@@ -6,7 +6,7 @@ import ssl
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, ClassVar
 from urllib.parse import urlparse
@@ -236,6 +236,16 @@ class RemnaWaveNode:
     def is_xray_running(self) -> bool:
         """Обратная совместимость: xray работает если нода подключена"""
         return self.is_connected
+
+
+@dataclass
+class InfraBillingNode:
+    uuid: str
+    node_uuid: str | None
+    provider_uuid: str
+    provider_name: str
+    label: str
+    next_billing_at: datetime
 
 
 @dataclass
@@ -602,6 +612,8 @@ class RemnaWaveAPI:
         *,
         retry_transient: bool = True,
     ) -> dict:
+        # retry_transient=False — для неидемпотентных запросов: панель могла выполнить запрос
+        # и ответить 502/503/504 или оборвать связь, повтор дал бы дубль. 429 повторяется всегда.
         if not self.session:
             raise RemnaWaveAPIError('Session not initialized. Use async context manager.')
 
@@ -655,7 +667,7 @@ class RemnaWaveAPI:
                         )
                         raise RemnaWaveTransientError(f'Rate limited: {method} {endpoint}', 429, response_data)
 
-                    if response.status in (502, 503, 504) and attempt < max_retries:
+                    if response.status in (502, 503, 504) and retry_transient and attempt < max_retries:
                         retry_after = _retry_after_seconds(response.headers) or base_delay * (2**attempt)
                         attempt += 1
                         logger.warning(
@@ -694,7 +706,7 @@ class RemnaWaveAPI:
                     return response_data
 
             except aiohttp.ClientError as e:
-                if attempt < max_retries:
+                if retry_transient and attempt < max_retries:
                     delay = base_delay * (2**attempt)
                     attempt += 1
                     logger.warning(
@@ -1403,6 +1415,60 @@ class RemnaWaveAPI:
     async def get_all_nodes(self) -> list[RemnaWaveNode]:
         response = await self._make_request('GET', '/api/nodes')
         return [self._parse_node(node) for node in response['response']]
+
+    async def get_infra_billing_nodes(self) -> list[InfraBillingNode]:
+        """GET /api/infra-billing/nodes — биллинг-ноды с датой следующей оплаты."""
+        response = await self._make_request('GET', '/api/infra-billing/nodes')
+        items = (response.get('response') or {}).get('billingNodes') or []
+        result: list[InfraBillingNode] = []
+        for item in items:
+            next_at = datetime.fromisoformat(item['nextBillingAt'].replace('Z', '+00:00'))
+            if next_at.tzinfo is None:
+                next_at = next_at.replace(tzinfo=UTC)
+            result.append(
+                InfraBillingNode(
+                    uuid=item['uuid'],
+                    node_uuid=item.get('nodeUuid'),
+                    provider_uuid=item['providerUuid'],
+                    provider_name=(item.get('provider') or {}).get('name') or '',
+                    label=(item.get('node') or {}).get('name') or item.get('name') or item['uuid'][:8],
+                    next_billing_at=next_at.astimezone(UTC),
+                )
+            )
+        return result
+
+    @staticmethod
+    def _iso_z(value: datetime) -> str:
+        if value.tzinfo is not None:
+            value = value.astimezone(UTC)
+        return value.strftime('%Y-%m-%dT%H:%M:%S.') + f'{value.microsecond // 1000:03d}Z'
+
+    async def update_infra_billing_nodes_date(self, uuids: list[str], next_billing_at: datetime) -> None:
+        """PATCH /api/infra-billing/nodes — новая дата следующей оплаты."""
+        await self._make_request(
+            'PATCH',
+            '/api/infra-billing/nodes',
+            data={'uuids': uuids, 'nextBillingAt': self._iso_z(next_billing_at)},
+        )
+
+    async def get_infra_billing_history(self, size: int = 50) -> list[dict]:
+        """GET /api/infra-billing/history — записи истории оплат."""
+        response = await self._make_request('GET', '/api/infra-billing/history', params={'start': 0, 'size': size})
+        return (response.get('response') or {}).get('records') or []
+
+    async def create_infra_billing_history(self, provider_uuid: str, amount: float, billed_at: datetime) -> list[dict]:
+        """POST /api/infra-billing/history — панель отдаёт первые 50 записей, а не созданную."""
+        response = await self._make_request(
+            'POST',
+            '/api/infra-billing/history',
+            data={'providerUuid': provider_uuid, 'amount': amount, 'billedAt': self._iso_z(billed_at)},
+            retry_transient=False,
+        )
+        return (response.get('response') or {}).get('records') or []
+
+    async def delete_infra_billing_history(self, history_uuid: str) -> None:
+        """DELETE /api/infra-billing/history/{uuid}."""
+        await self._make_request('DELETE', f'/api/infra-billing/history/{history_uuid}')
 
     async def get_all_hosts(self) -> list[RemnaWaveHost]:
         """GET /api/hosts — все хосты панели (включая отключённые и скрытые)."""

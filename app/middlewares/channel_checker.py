@@ -20,6 +20,7 @@ from app.localization.loader import DEFAULT_LANGUAGE
 from app.localization.texts import get_texts
 from app.services.admin_notification_service import AdminNotificationService
 from app.services.channel_subscription_service import channel_subscription_service
+from app.services.infra_billing.admin_chat import is_infra_billing_admin_chat_event
 from app.services.subscription_service import SubscriptionService
 from app.utils.cache import cache
 from app.utils.check_reg_process import is_registration_process
@@ -121,6 +122,10 @@ class ChannelCheckerMiddleware(BaseMiddleware):
             'noop',
             'current_page',
         ):
+            return await handler(event, data)
+
+        # Кнопки автоучёта в админ-чате: не-админу откажет admin_required, без просьбы подписаться в группе
+        if is_infra_billing_admin_chat_event(event):
             return await handler(event, data)
 
         if settings.is_admin(telegram_id):

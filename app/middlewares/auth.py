@@ -13,6 +13,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from app.config import settings
 from app.database.crud.user import get_user_by_telegram_id
 from app.database.database import AsyncSessionLocal
+from app.services.infra_billing.admin_chat import is_infra_billing_admin_chat_event
 from app.services.remnawave_service import RemnaWaveService
 from app.states import RegistrationStates
 from app.utils.check_reg_process import is_registration_process
@@ -99,8 +100,15 @@ class AuthMiddleware(BaseMiddleware):
 
                     is_start_command = isinstance(event, Message) and event.text and event.text.startswith('/start')
 
-                    if is_reg_process or is_channel_check or is_start_command:
-                        if is_start_command:
+                    # Админ из ADMIN_IDS мог не регистрироваться в боте; права проверит admin_required
+                    is_infra_billing = is_infra_billing_admin_chat_event(event)
+
+                    if is_reg_process or is_channel_check or is_start_command or is_infra_billing:
+                        if is_infra_billing:
+                            logger.info(
+                                '💳 Пропускаем незарегистрированного к кнопкам автоучёта оплат', user_id=user.id
+                            )
+                        elif is_start_command:
                             logger.info('🚀 Пропускаем команду /start от пользователя', user_id=user.id)
                         elif is_channel_check:
                             logger.info(
@@ -110,7 +118,7 @@ class AuthMiddleware(BaseMiddleware):
                             logger.info('🔍 Пропускаем пользователя в процессе регистрации', user_id=user.id)
                         data['db'] = db
                         data['db_user'] = None
-                        data['is_admin'] = False
+                        data['is_admin'] = is_infra_billing and settings.is_admin(user.id)
                         result = await handler(event, data)
                         await db.commit()
                         return result

@@ -4044,6 +4044,51 @@ class SystemSetting(Base):
     updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
 
 
+class InfraBillingNodePrice(Base):
+    """Цена биллинг-ноды и последняя замеченная дата следующей оплаты."""
+
+    __tablename__ = 'infra_billing_node_prices'
+
+    billing_node_uuid = Column(String(36), primary_key=True)
+    label = Column(String(255), nullable=False)
+    amount = Column(Numeric(12, 2), nullable=True)
+    currency = Column(String(3), nullable=True)
+    last_seen_next_billing_at = Column(AwareDateTime(), nullable=False)
+    updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
+
+
+class InfraBillingRecord(Base):
+    """Журнал автозаписей оплат серверов в Infra billing панели."""
+
+    __tablename__ = 'infra_billing_records'
+    __table_args__ = (
+        Index(
+            'uq_infra_billing_records_active',
+            'billing_node_uuid',
+            'new_next_billing_at',
+            unique=True,
+            postgresql_where=text("status IN ('pending','posting','recorded')"),
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    billing_node_uuid = Column(String(36), nullable=False, index=True)
+    provider_uuid = Column(String(36), nullable=False)
+    label = Column(String(255), nullable=False)
+    status = Column(String(16), nullable=False)
+    history_uuid = Column(String(36), nullable=True)
+    months = Column(Integer, nullable=False)
+    source_amount = Column(Numeric(12, 2), nullable=True)
+    source_currency = Column(String(3), nullable=True)
+    fx_rate = Column(Numeric(12, 4), nullable=True)
+    amount_rub = Column(Numeric(12, 2), nullable=True)
+    paid_on = Column(Date, nullable=False)
+    old_next_billing_at = Column(AwareDateTime(), nullable=False)
+    new_next_billing_at = Column(AwareDateTime(), nullable=False)
+    created_at = Column(AwareDateTime(), default=func.now())
+    updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
+
+
 class EmailTemplate(Base):
     """Custom email template overrides (accessed via raw SQL in cabinet services)."""
 

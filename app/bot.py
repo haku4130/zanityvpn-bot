@@ -31,6 +31,7 @@ from app.handlers.admin import (
     coupons as admin_coupons,
     daily_contests as admin_daily_contests,
     faq as admin_faq,
+    infra_billing as admin_infra_billing,
     main as admin_main,
     maintenance as admin_maintenance,
     messages as admin_messages,
@@ -185,6 +186,8 @@ async def setup_bot() -> tuple[Bot, Dispatcher]:
     dp.message.middleware(SubscriptionStatusMiddleware())
     dp.callback_query.middleware(SubscriptionStatusMiddleware())
     dp.pre_checkout_query.middleware(SubscriptionStatusMiddleware())
+    # Первыми: ответ на промпт автоучёта не должен уйти в FSM-хендлеры других разделов
+    admin_infra_billing.register_handlers(dp)
     support.register_command_handlers(dp)
     start.register_handlers(dp)
     menu.register_handlers(dp)

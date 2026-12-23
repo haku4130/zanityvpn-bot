@@ -298,6 +298,10 @@ class Settings(BaseSettings):
     REMNAWAVE_WEBHOOK_NODE_COALESCE_WINDOW_SECONDS: float = 10.0
     REMNAWAVE_WEBHOOK_NODE_BUFFER_MAX: int = 500
 
+    # Автоучёт оплат серверов: перенос nextBillingAt в Infra billing → запись в историю платежей
+    INFRA_BILLING_AUTORECORD_ENABLED: bool = False
+    INFRA_BILLING_AUTORECORD_INTERVAL_SECONDS: int = 300
+
     # Ограниченный grace-доступ для продления истёкшей подписки.
     # Режимы: false (выключено), observe (только журнал), true (активно),
     # drain (не выдавать новые grace-сессии, но завершать уже открытые).

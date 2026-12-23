@@ -510,6 +510,8 @@ class BotConfigurationService:
         'REMNAWAVE_AUTO_SYNC_ENABLED': 'REMNAWAVE',
         'REMNAWAVE_AUTO_SYNC_TIMES': 'REMNAWAVE',
         'REMNAWAVE_API_REQUESTS_PER_MINUTE': 'REMNAWAVE',
+        'INFRA_BILLING_AUTORECORD_ENABLED': 'REMNAWAVE',
+        'INFRA_BILLING_AUTORECORD_INTERVAL_SECONDS': 'REMNAWAVE',
         'CABINET_REMNA_SUB_CONFIG': 'MINIAPP',
         # Date format applied to email-template variables
         # (expires_at, new_expires_at). Lives in the TIMEZONE
@@ -2662,6 +2664,13 @@ class BotConfigurationService:
                         asyncio.create_task(backup_service.stop_auto_backup())
                 except Exception as error:
                     logger.error('Не удалось применить новые настройки бекапа', error=error)
+            elif key in {'INFRA_BILLING_AUTORECORD_ENABLED', 'INFRA_BILLING_AUTORECORD_INTERVAL_SECONDS'}:
+                try:
+                    from app.services.infra_billing.autorecord_service import infra_billing_autorecord_service
+
+                    infra_billing_autorecord_service.schedule_restart()
+                except Exception as error:
+                    logger.error('Не удалось перезапустить автоучёт оплат серверов', error=error)
             elif key in {
                 'REMNAWAVE_API_URL',
                 'REMNAWAVE_API_KEY',

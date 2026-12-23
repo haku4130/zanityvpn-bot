@@ -12,6 +12,7 @@ queries from those chats. Only private (DM) interactions are processed.
 Not registered on chat_member — channel_member.py needs ChatMemberUpdated
 events from groups/channels to track required channel subscriptions.
 Not registered on pre_checkout_query — no chat context, always private.
+Exception: infra-billing buttons and replies to its prompts in the admin chat.
 """
 
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ from aiogram.enums import ChatType
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from app.keyboards.group_callbacks import is_group_safe_callback
+from app.services.infra_billing.admin_chat import is_infra_billing_admin_chat_event
 
 
 logger = structlog.get_logger(__name__)
@@ -37,6 +39,9 @@ class ChatTypeFilterMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
+        if is_infra_billing_admin_chat_event(event):
+            return await handler(event, data)
+
         chat = None
         if isinstance(event, Message):
             chat = event.chat
